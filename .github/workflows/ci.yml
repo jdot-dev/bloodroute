@@ -32,6 +32,8 @@ jobs:
       - run: cargo build --workspace --bins --locked
       - run: cargo test --workspace --locked
       - run: target/debug/rr demo
+      - name: Run live router end-to-end checks
+        run: python3 scripts/router_e2e.py --binary target/debug/rr
       - name: Exercise the Python client against a loopback provider
         run: cargo test --locked --bin rr standalone_client_sends_one_chat -- --ignored
 
@@ -70,3 +72,4 @@ jobs:
           blood build --release -o rr
           ./rr --version
           ./rr demo
+          python3 ../scripts/router_e2e.py --binary ./rr

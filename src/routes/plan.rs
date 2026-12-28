@@ -87,7 +87,8 @@ impl<'a> Plan<'a, '_> {
                 return priority;
             }
             match route.strategy {
-                Strategy::Balanced | Strategy::Weighted => ua.last.cmp(&ub.last),
+                Strategy::Balanced => ua.last.cmp(&ub.last),
+                Strategy::Weighted => std::cmp::Ordering::Equal,
                 Strategy::Latency => ua
                     .latency_ms
                     .cmp(&ub.latency_ms)

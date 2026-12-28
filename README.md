@@ -112,22 +112,28 @@ the Rust reference tree and the Blood/Synergy port are both checked in CI. the B
 | check | command | what it covers |
 | --- | --- | --- |
 | Rust reference | `cargo test --workspace --locked` | ledger CLI, ask/MCP clients, routes CLI, named-route and checked-gateway regressions including crash recovery |
-| Blood/Synergy port | `cd blood && blood pkg fetch && blood check && blood test` | 23 boundary and stream tests. `blood build --release -o rr` builds the matching `rr` binary. |
-| loopback speed | `python3 scripts/bench.py` | release binaries against the same local mock upstream |
+| Blood/Synergy port | `cd blood && blood pkg fetch && blood check && blood test` | 25 boundary and stream tests. `blood build --release -o rr` builds the matching `rr` binary. |
+| live router e2e | `python3 scripts/router_e2e.py --binary <rr>` | cost selection, deterministic weighted selection across restart, health failover and persistence across restart; CI runs it against both binaries |
+| deeper loopback speed | `python3 scripts/bench.py` | sequential chat, concurrent chat, SSE streaming and checked-receipt validation against the same local mock upstream |
 
-release builds measured on an AMD Ryzen 9 9900X, Linux 7.4 (`scripts/bench.py --rounds 15 --requests 60`):
+release builds measured on an AMD Ryzen 9 9900X, Linux 7.4 (`scripts/bench.py`, 60 fresh-connection requests per probe, concurrency 8):
 
 | metric | Rust | Blood |
 | --- | ---: | ---: |
-| binary size | 10,347 KiB | 2,580 KiB |
-| `--version` startup | 1.58 ms | 1.65 ms |
-| `routes providers` | 2.05 ms | 1.43 ms |
-| `status --json` | 1.70 ms | 1.27 ms |
-| local route chat p50 | 43.06 ms | 0.84 ms |
-| local route chat p95 | 49.06 ms | 41.47 ms |
-| local route chat throughput | 23 req/s | 264 req/s |
+| binary size | 10,339 KiB | 2,590 KiB |
+| `--version` startup | 0.41 ms | 0.31 ms |
+| `routes providers` | 0.41 ms | 0.32 ms |
+| `status --json` | 0.44 ms | 0.36 ms |
+| route chat sequential | 4,745 req/s | 1,663 req/s |
+| route chat p50 / p95 (sequential) | 0.21 / 0.27 ms | 0.42 / 0.70 ms |
+| route chat concurrent ×8 | 4,007 req/s | 2,383 req/s |
+| route chat concurrent p95 | 2.84 ms | 11.60 ms |
+| SSE stream | 4,604 streams/s | 1,590 streams/s |
+| SSE stream p95 | 0.37 ms | 0.71 ms |
+| checked receipt route | 3,488 req/s | 1,747 req/s |
+| checked receipt p95 | 0.50 ms | 0.75 ms |
 
-the chat probe is one persistent loopback provider, one local `unpriced` route and a fresh HTTP connection per request. it measures the gateway boundary, not model latency or public-network behavior; rerun `scripts/bench.py` on your host rather than treating these numbers as a guarantee.
+method: release binaries, one loopback mock provider per probe, fresh HTTP connection per request, 3 warmups, one local `unpriced` route (or one `checked` account pointing at the loopback mock to exercise zero-cost receipt validation). the mock upstream enables `TCP_NODELAY`; without it Python's mock server triggers 40 ms delayed-ACK stalls and measures the harness rather than the router. concurrency probes use one account per in-flight request because an account permits one active attempt. these are loopback boundary numbers, not model latency, public-network behavior or a checked listener talking to OpenRouter; rerun `scripts/bench.py` on your host rather than treating them as a guarantee.
 
 ## project status
 

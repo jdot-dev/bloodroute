@@ -38,6 +38,31 @@ fn err_response(id: std.json.Value, code: i64, message: str) -> std.json.Value {
     ])
 }
 
+fn invalid_request_response() -> std.json.Value {
+    let err = rr.wire.pairs_object([
+        ("code".clone(), std.json.Value.from_i64(-32600)),
+        ("message".clone(), rr.wire.vstr("Invalid request")),
+    ])
+    make_obj([
+        ("jsonrpc".clone(), rr.wire.vstr("2.0")),
+        ("error".clone(), err),
+    ])
+}
+
+fn params_error(id: std.json.Value, detail: str) -> std.json.Value {
+    let data = rr.wire.pairs_object([("detail".clone(), rr.wire.vstr(detail))])
+    let err = rr.wire.pairs_object([
+        ("code".clone(), std.json.Value.from_i64(-32602)),
+        ("message".clone(), rr.wire.vstr("invalid parameters for tools/call")),
+        ("data".clone(), data),
+    ])
+    make_obj([
+        ("jsonrpc".clone(), rr.wire.vstr("2.0")),
+        ("id".clone(), id.clone()),
+        ("error".clone(), err),
+    ])
+}
+
 fn tools_list() -> std.json.Value {
     let prompt_desc = rr.wire.vstr("Text cleared for every provider allowed by the configured destination.")
     let system_desc = rr.wire.vstr("Optional inline instructions, also shared with the provider.")
@@ -45,8 +70,9 @@ fn tools_list() -> std.json.Value {
         ("type".clone(), rr.wire.vstr("string")),
         ("description".clone(), prompt_desc),
     ])
+    let system_types = rr.wire.array_of([rr.wire.vstr("string"), rr.wire.vstr("null")])
     let system_prop = rr.wire.pairs_object([
-        ("type".clone(), rr.wire.vstr("string")),
+        ("type".clone(), system_types),
         ("description".clone(), system_desc),
     ])
     let props = rr.wire.pairs_object([
@@ -54,6 +80,7 @@ fn tools_list() -> std.json.Value {
         ("system".clone(), system_prop),
     ])
     let schema = rr.wire.pairs_object([
+        ("$$schema".clone(), rr.wire.vstr("https://json-schema.org/draft/2020-12/schema")),
         ("type".clone(), rr.wire.vstr("object")),
         ("properties".clone(), props),
         ("required".clone(), rr.wire.array_of([rr.wire.vstr("prompt")])),
@@ -97,54 +124,84 @@ fn tool_success(answer: std.json.Value) -> std.json.Value {
     ])
 }
 
-fn read_ask_args(args: std.json.Value) -> Option<(str, Option<str>)> {
-    let .Some(o) = rr.wire.obj_of(args) else {
-        return .None
+enum ArgsResult {
+    Ok { prompt: str, system: Option<str> }
+    Bad { message: str }
+}
+
+fn serde_type(v: std.json.Value) -> str {
+    if v.is_null() {
+        return "null"
     }
-    if !rr.wire.strict_shape(o, ["prompt", "system"], ["prompt"]) {
-        return .None
+    if v.is_bool() {
+        if v.as_bool() ?? false {
+            return "boolean `true`"
+        }
+        return "boolean `false`"
+    }
+    if v.is_number() {
+        if v.as_i64() is .Some(n) {
+            return "integer `$n`"
+        }
+        let f = v.as_f64() ?? 0.0
+        return "floating point `$f`"
+    }
+    if v.is_str() {
+        let s = v.as_str() ?? ""
+        return "string \"$s\""
+    }
+    if v.is_array() {
+        return "sequence"
+    }
+    if v.is_object() {
+        return "map"
+    }
+    "value"
+}
+
+fn read_ask_args(args: std.json.Value) -> ArgsResult {
+    let .Some(o) = rr.wire.obj_of(args) else {
+        return .Bad { message: "invalid type: ${serde_type(args)}, expected a map" }
+    }
+    for i in 0..o.keys.len() {
+        let key = o.keys[i]
+        if key != "prompt" && key != "system" {
+            return .Bad { message: "unknown field `$key`, expected `prompt` or `system`" }
+        }
+        for j in 0..i {
+            if o.keys[j] == key {
+                return .Bad { message: "duplicate field `$key`" }
+            }
+        }
     }
     let .Some(pv) = rr.wire.get_field(o, "prompt") else {
-        return .None
+        return .Bad { message: "missing field `prompt`" }
     }
     let .Some(prompt) = pv.as_str() else {
-        return .None
+        return .Bad { message: "invalid type: ${serde_type(pv)}, expected a string" }
     }
     let system: Option<str> = .None
     if rr.wire.has_field(o, "system") {
-        let .Some(sv) = rr.wire.get_field(o, "system") else {
-            return .None
+        let .Some(sv) = rr.wire.get_field(o.clone(), "system") else {
+            return .Bad { message: "missing field `system`" }
         }
         if !sv.is_null() {
             let .Some(s) = sv.as_str() else {
-                return .None
+                return .Bad { message: "invalid type: ${serde_type(sv)}, expected a string" }
             }
             system = .Some(s)
         }
     }
-    .Some((prompt, system))
+    .Ok { prompt, system }
 }
 
-fn call_tool(route: Option<str>, params: std.json.Value) -> std.json.Value needs { std.sys.Env, http.Client } fails { rr.Err } {
-    let .Some(po) = rr.wire.obj_of(params) else {
-        fail rr.Err { msg: "invalid params" }
-    }
-    let .Some(nv) = rr.wire.get_field(po, "name") else {
-        fail rr.Err { msg: "invalid params" }
-    }
-    let .Some(name) = nv.as_str() else {
-        fail rr.Err { msg: "invalid params" }
-    }
-    if name != "rr_ask" {
-        fail rr.Err { msg: "unknown tool: $name" }
-    }
-    let .Some(av) = rr.wire.get_field(po, "arguments") else {
-        fail rr.Err { msg: "invalid params" }
-    }
-    let .Some((prompt, system)) = read_ask_args(av) else {
-        fail rr.Err { msg: "invalid params" }
-    }
-    let settings = rr.ask.load(route)?
+enum LineAction {
+    Ignore
+    Reply { value: std.json.Value }
+    Call { id: std.json.Value, prompt: str, system: Option<str> }
+}
+
+fn ask_call(settings: rr.ask.Settings, system: Option<str>, prompt: str) -> std.json.Value needs { http.Client } {
     let answer = try {
         rr.ask.ask(settings, system, prompt)?
     } catch {
@@ -153,12 +210,79 @@ fn call_tool(route: Option<str>, params: std.json.Value) -> std.json.Value needs
     tool_success(answer)
 }
 
-fn handle_line(route: Option<str>, line: str) -> Option<std.json.Value> needs { std.sys.Env, http.Client } {
+fn clone_settings(s: rr.ask.Settings) -> rr.ask.Settings {
+    rr.ask.Settings {
+        model: s.model.clone(),
+        key: s.key.clone(),
+        port: s.port,
+        tokens: s.tokens,
+        routed: s.routed,
+    }
+}
+
+fn parse_id(text: str) -> std.json.Value {
+    match rr.wire.parse_value(std.bytes.of_str(text)) {
+        .Some(v) => v,
+        .None => rr.wire.vnull(),
+    }
+}
+
+fn claim_busy(busy: view std.sync.Shared<std.sync.Mutex<bool>>) -> bool {
+    let claimed = std.sync.Shared.try_with_mutex(busy, { mut active =>
+        if active {
+            false
+        } else {
+            active = true
+            true
+        }
+    })
+    claimed ?? false
+}
+
+fn release_busy(busy: view std.sync.Shared<std.sync.Mutex<bool>>) {
+    let _ = std.sync.Shared.try_with_mutex(busy, { mut active =>
+        active = false
+        true
+    })
+}
+
+fn write_reply(out: view std.sync.Shared<std.sync.Mutex<bool>>, reply: std.json.Value) -> bool needs { std.sys.Fs } {
+    let line = "${reply.encode()}\n"
+    let bytes = std.bytes.of_str(line)
+    std.sync.Shared.with_mutex(out, { guard =>
+        let _ = guard
+        rr.fsx.raw_write_all(1, bytes)
+    })
+}
+
+fn reap_finished(move workers: Vec<std.sys.Thread<()>>) -> Vec<std.sys.Thread<()>> {
+    let keep: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    let n = Vec.len_linear(workers)
+    for _ in 0..n {
+        let popped = try {
+            std.Option<std.sys.Thread<()>>.Some(workers.pop_linear()?)
+        } catch {
+            std.NotFound { .. } => std.Option<std.sys.Thread<()>>.None,
+        }
+        let .Some(t) = popped else {
+            break
+        }
+        if std.sys.Thread.is_finished(t) {
+            std.sys.Thread.join(move t)
+        } else {
+            keep.push_linear(move t)
+        }
+    }
+    workers.drain_with { move t => std.sys.Thread.join(move t) }
+    keep
+}
+
+fn handle_line(line: str) -> LineAction {
     let .Some(msg) = rr.wire.parse_value(std.bytes.of_str(line)) else {
-        return .Some(err_response(rr.wire.vnull(), -32700, "parse error"))
+        return .Ignore
     }
     let .Some(o) = rr.wire.obj_of(msg) else {
-        return .Some(err_response(rr.wire.vnull(), -32600, "invalid request"))
+        return .Reply { value: invalid_request_response() }
     }
     let id: Option<std.json.Value> = if rr.wire.has_field(o, "id") {
         rr.wire.get_field(o, "id")
@@ -166,25 +290,19 @@ fn handle_line(route: Option<str>, line: str) -> Option<std.json.Value> needs { 
         .None
     }
     let .Some(mv) = rr.wire.get_field(o, "method") else {
-        if id is .Some(i) {
-            return .Some(err_response(i, -32600, "invalid request"))
-        }
-        return .None
+        return .Reply { value: invalid_request_response() }
     }
     let .Some(method) = mv.as_str() else {
-        if id is .Some(i) {
-            return .Some(err_response(i, -32600, "invalid request"))
-        }
-        return .None
+        return .Reply { value: invalid_request_response() }
     }
     if method == "notifications/initialized" || method == "notifications/cancelled" {
-        return .None
+        return .Ignore
     }
     let .Some(idv) = id else {
-        return .None
+        return .Ignore
     }
     if method == "ping" {
-        return .Some(ok_response(idv, rr.wire.vobj(std.json.object())))
+        return .Reply { value: ok_response(idv, rr.wire.vobj(std.json.object())) }
     }
     if method == "initialize" {
         let requested = if rr.wire.has_field(o, "params") {
@@ -216,32 +334,119 @@ fn handle_line(route: Option<str>, line: str) -> Option<std.json.Value> needs { 
             ("capabilities".clone(), caps),
             ("serverInfo".clone(), info),
         ])
-        return .Some(ok_response(idv, result))
+        return .Reply { value: ok_response(idv, result) }
     }
     if method == "tools/list" {
-        return .Some(ok_response(idv, tools_list()))
+        return .Reply { value: ok_response(idv, tools_list()) }
     }
     if method == "tools/call" {
-        let .Some(params) = rr.wire.get_field(o, "params") else {
-            return .Some(err_response(idv, -32602, "invalid params"))
-        }
-        let result: std.json.Value = try {
-            call_tool(route, params)?
-        } catch {
-            rr.Err { msg } => {
-                if msg == "invalid params" {
-                    return .Some(err_response(idv, -32602, "invalid params"))
+        let params_opt = rr.wire.get_field(o.clone(), "params")
+        let params = match params_opt {
+            .None => params_error(idv, "missing params object for tools/call"),
+            .Some(p) => {
+                if p.is_null() {
+                    params_error(idv, "missing params object for tools/call")
+                } else if rr.wire.obj_of(p.clone()) is .None {
+                    invalid_request_response()
+                } else {
+                    let .Some(po) = rr.wire.obj_of(p) else {
+                        return .Reply { value: invalid_request_response() }
+                    }
+                    let .Some(nv) = rr.wire.get_field(po.clone(), "name") else {
+                        return .Reply { value: params_error(idv, "missing field `name`") }
+                    }
+                    let .Some(name) = nv.as_str() else {
+                        return .Reply { value: params_error(idv, "invalid type: ${serde_type(nv)}, expected a string") }
+                    }
+                    if name != "rr_ask" {
+                        return .Reply { value: err_response(idv, -32602, "tool not found") }
+                    }
+                    let args = if rr.wire.has_field(po.clone(), "arguments") {
+                        let .Some(av) = rr.wire.get_field(po, "arguments") else {
+                            return .Reply { value: params_error(idv, "null value not allowed for field `arguments`") }
+                        }
+                        if av.is_null() {
+                            return .Reply { value: params_error(idv, "null value not allowed for field `arguments`") }
+                        }
+                        if rr.wire.obj_of(av.clone()) is .None {
+                            return .Reply { value: params_error(idv, "invalid type: ${serde_type(av)}, expected a map") }
+                        }
+                        av
+                    } else {
+                        rr.wire.vobj(std.json.object())
+                    }
+                    match read_ask_args(args) {
+                        .Bad { message } => {
+                            return .Reply { value: ok_response(idv, tool_error("failed to deserialize parameters: $message")) }
+                        },
+                        .Ok { prompt, system } => return .Call { id: idv, prompt, system },
+                    }
                 }
-                return .Some(err_response(idv, -32602, msg))
             },
         }
-        return .Some(ok_response(idv, result))
+        return .Reply { value: params }
     }
-    .Some(err_response(idv, -32601, "method not found"))
+    .Reply { value: err_response(idv, -32601, method.clone()) }
 }
 
-pub fn run(route: Option<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.os.Libc, http.Client } fails { rr.Err } {
-    let _validated = rr.ask.load(route)?
+struct CallArg {
+    id_json: str
+    prompt: str
+    system: Option<str>
+    settings: rr.ask.Settings
+    busy: std.sync.Shared<std.sync.Mutex<bool>>
+    out: std.sync.Shared<std.sync.Mutex<bool>>
+}
+
+fn worker_entry(move arg: CallArg) needs {
+    std.sys.Net,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Poll,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+    http.HostLookup,
+} {
+    let CallArg { id_json, prompt, system, settings, busy, out } = arg
+    let result: std.json.Value = provide {
+        http.Client.Reactor(
+            http.ClientReactorConfig.default()
+                .with_allow_http(true)
+                .with_allow_private_ips(true),
+        )
+    } {
+        ask_call(settings, system, prompt)
+    }
+    release_busy(busy)
+    let id = parse_id(id_json)
+    let _ = write_reply(out, ok_response(id, result))
+    std.sync.Shared.release_mutex(busy)
+    std.sync.Shared.release_mutex(out)
+}
+
+pub fn run(route: Option<str>) needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Threads,
+    http.Client,
+    std.sys.Poll,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+    http.HostLookup,
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Net,
+} fails { rr.Err } {
+    let settings = rr.ask.load(route)?
+    let busy = std.sync.Shared.new_mutex<bool>(false)
+    let out = std.sync.Shared.new_mutex<bool>(false)
+    let workers: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
     let acc = std.bytes.Bytes.new()
     loop {
         let .Some(n) = read_some(mut acc) else {
@@ -265,12 +470,45 @@ pub fn run(route: Option<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, s
             if trimmed.len() == 0 {
                 continue
             }
-            let reply = handle_line(route, trimmed.clone())
-            if reply is .Some(v) {
-                std.sys.Stdio.write_out("${v.encode()}\n") ?? fail rr.Err { msg: "MCP initialization failed" }
+            match handle_line(trimmed.clone()) {
+                .Ignore => (),
+                .Reply { value } => {
+                    let _ = write_reply(out, value)
+                },
+                .Call { id, prompt, system } => {
+                    if !claim_busy(busy) {
+                        let _ = write_reply(out, ok_response(id, tool_error("another request is in progress")))
+                    } else {
+                        let arg = CallArg {
+                            id_json: id.encode(),
+                            prompt,
+                            system,
+                            settings: clone_settings(settings),
+                            busy: busy.share(),
+                            out: out.share(),
+                        }
+                        let res = std.sys.Thread.spawn(move arg, std.sys.Thread.Options {}, worker_entry)
+                        match res {
+                            .Ok(t) => workers.push_linear(move t),
+                            .Err(e) => {
+                                let std.sys.Thread.SpawnError { arg, error } = e
+                                let _ = error
+                                let CallArg { id_json, prompt: _, system: _, settings: _, busy: b, out: o } = arg
+                                release_busy(b)
+                                let _ = write_reply(o, ok_response(parse_id(id_json), tool_error("MCP request failed")))
+                                std.sync.Shared.release_mutex(b)
+                                std.sync.Shared.release_mutex(o)
+                            },
+                        }
+                    }
+                },
             }
+            workers = reap_finished(move workers)
         }
     }
+    workers.drain_with { move t => std.sys.Thread.join(move t) }
+    std.sync.Shared.release_mutex(busy)
+    std.sync.Shared.release_mutex(out)
 }
 
 fn read_some(mut acc: std.bytes.Bytes) -> Option<u64> needs { std.sys.Stdio } {

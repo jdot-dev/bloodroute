@@ -73,3 +73,31 @@ jobs:
           ./rr --version
           ./rr demo
           python3 ../scripts/router_e2e.py --binary ./rr
+
+  parity:
+    name: Linux · Rust + Blood parity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - name: Install Clang and Blood 0.0.25
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang
+          curl -fsSL https://blood-lang.org/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version 0.0.25
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Build both binaries
+        run: |
+          cargo build --release --locked --bin rr
+          cd blood
+          blood pkg fetch
+          blood build --release -o rr
+      - name: Compare Rust and Blood behavior
+        run: python3 scripts/parity.py --rust target/release/rr --blood blood/rr

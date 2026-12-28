@@ -96,6 +96,7 @@ the Rust tree remains the reference implementation. the Blood/Synergy tree under
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 cd blood
+blood pkg fetch
 blood check
 blood test
 blood build -o rr
@@ -111,7 +112,7 @@ the Rust reference tree and the Blood/Synergy port are both checked in CI. the B
 | check | command | what it covers |
 | --- | --- | --- |
 | Rust reference | `cargo test --workspace --locked` | ledger CLI, ask/MCP clients, routes CLI, named-route and checked-gateway regressions including crash recovery |
-| Blood/Synergy port | `cd blood && blood check && blood test` | 23 boundary and stream tests; `blood build --release -o rr` builds the matching `rr` binary |
+| Blood/Synergy port | `cd blood && blood pkg fetch && blood check && blood test` | 23 boundary and stream tests. `blood build --release -o rr` builds the matching `rr` binary. |
 | loopback speed | `python3 scripts/bench.py` | release binaries against the same local mock upstream |
 
 release builds measured on an AMD Ryzen 9 9900X, Linux 7.4 (`scripts/bench.py --rounds 15 --requests 60`):

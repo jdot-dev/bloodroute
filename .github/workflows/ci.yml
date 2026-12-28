@@ -64,6 +64,7 @@ jobs:
       - name: Check, test and build the Blood/Synergy port
         working-directory: blood
         run: |
+          blood pkg fetch
           blood check
           blood test
           blood build --release -o rr

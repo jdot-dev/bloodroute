@@ -1,0 +1,201 @@
+//! Boundary tests ported from `rattle/src/tests.rt` and the Rust policy
+//! reservation boundaries in `src/tests.rs`.
+namespace policy
+
+test "last dispatch" {
+    let (sent, left) = reserve(1, 4096, true, true, false)
+    let (again, after) = reserve(left, 1, true, true, false)
+    assert sent && left == 0 && !again && after == 0
+}
+
+test "denied dispatches preserve the budget" {
+    let price = reserve(2, 1, true, false, false)
+    let route = reserve(2, 1, false, true, false)
+    let halted = reserve(2, 1, true, true, true)
+    let empty = reserve(2, 0, true, true, false)
+    let large = reserve(2, 4097, true, true, false)
+    assert !price.0 && price.1 == 2
+    assert !route.0 && route.1 == 2
+    assert !halted.0 && halted.1 == 2
+    assert !empty.0 && empty.1 == 2
+    assert !large.0 && large.1 == 2
+}
+
+test "unfinished dispatch stays closed" {
+    let debit = step(2, false, 'D')
+    let retry = step(debit.1, debit.2, 'D')
+    let junk = step(retry.1, retry.2, 255)
+    let settle = step(junk.1, junk.2, 'Z')
+    let duplicate = step(settle.1, settle.2, 'Z')
+    let empty = step(0, false, 'D')
+    assert debit.0 && debit.1 == 1 && debit.2
+    assert !retry.0 && retry.1 == 1 && retry.2
+    assert !junk.0 && junk.1 == 1 && junk.2
+    assert settle.0 && settle.1 == 1 && !settle.2
+    assert !duplicate.0 && duplicate.1 == 1 && !duplicate.2
+    assert !empty.0 && empty.1 == 0 && !empty.2
+}
+
+test "decimal bytes are exact" {
+    assert explicit_zero(b"0")
+    assert explicit_zero(b"0.0")
+    assert explicit_zero(b"0.0000000000")
+    assert !explicit_zero(b"")
+    assert !explicit_zero(b"0.")
+    assert !explicit_zero(b"-0")
+    assert !explicit_zero(b"1e-999")
+    assert !explicit_zero(b"0.0000000001")
+    assert !explicit_zero(b"0.00 ")
+    assert !explicit_zero(b"00")
+}
+
+test "cost details must be complete" {
+    assert itemized(false, false, false)
+    assert itemized(true, true, true)
+    assert !itemized(true, true, false)
+    assert !itemized(true, false, true)
+    assert !itemized(true, false, false)
+}
+
+test "no wrapping or excess tokens" {
+    let top: u64 = 18446744073709551615
+    assert balanced(top - 1, 1, top, 1, 0, 1)
+    assert !balanced(top, 1, 0, 1, 0, 0)
+    assert !balanced(1, top, 0, 1, 0, 0)
+    assert !balanced(4, 2, 6, 1, 0, 0)
+    assert !balanced(4, 2, 6, 2, 5, 0)
+    assert !balanced(4, 2, 6, 2, 0, 3)
+    assert !balanced(4, 2, 7, 2, 0, 0)
+}
+
+test "only complete verified answers" {
+    assert release(b"0.00", true, false, true, true)
+    assert !release(b"0.01", true, false, true, true)
+    assert !release(b"0", false, false, true, true)
+    assert !release(b"0", true, true, true, true)
+    assert !release(b"0", true, false, false, true)
+    assert !release(b"0", true, false, true, false)
+}
+
+test "tool use and private dependencies stay local" {
+    assert shareable(true, false)
+    assert !shareable(false, false)
+    assert !shareable(true, true)
+    assert cloud_allowed(true, true, false, false)
+    assert !cloud_allowed(false, true, false, false)
+    assert !cloud_allowed(true, false, false, false)
+    assert !cloud_allowed(true, true, true, false)
+    assert !cloud_allowed(true, true, false, true)
+}
+
+test "restart reconstructs unfinished attempts" {
+    let live = replay(3, b"DZ....")
+    let interrupted = replay(3, b"DZD...")
+    let exhausted = replay(2, b"DZDZ")
+    let bad = replay(3, b"DZ..DZ")
+    let overspent = replay(1, b"DZDZ")
+    let (retry, left) = reserve(interrupted.1, 4, true, true, interrupted.2)
+    assert live.0 && live.1 == 2 && !live.2
+    assert interrupted.0 && interrupted.1 == 1 && interrupted.2
+    assert !retry && left == 1
+    assert exhausted.0 && exhausted.1 == 0 && !exhausted.2
+    assert !bad.0 && !overspent.0
+}
+
+// Exercise full storage capacity without the comparison adapter's frame limit.
+test "every prefix and damaged position of a full journal" {
+    let events: Vec<u8> = Vec.filled(512, '.')
+    let empty = replay(256, events)
+    assert empty.0 && empty.1 == 256 && !empty.2
+    let total: u64 = 512
+    for i in 0..total {
+        events[i] = '?'
+        assert !replay(256, events).0
+        let pending = i % 2 == 0
+        events[i] = if pending { 'D' } else { 'Z' }
+        let (valid, remaining, open) = replay(256, events)
+        assert valid
+        assert remaining.to_u64() == (511 - i) / 2
+        assert open == pending
+    }
+}
+
+test "disconnected lanes share only the initial budget" {
+    let a = allocate(5, 2)
+    let b = allocate(a.1, 3)
+    let c = allocate(b.1, 1)
+    let interrupted = replay(2, b"D...")
+    let other = replay(3, b"DZDZ..")
+    assert a.0 && b.0 && !c.0 && c.1 == 0
+    assert interrupted.0 && interrupted.2 && interrupted.1 == 1
+    assert other.0 && !other.2 && other.1 == 1
+    assert !allocate(1, 0).0
+    assert !allocate(257, 257).0
+    assert allocate(256, 256).0
+}
+
+test "planning never opens an expired or stale dispatch" {
+    let fresh = current(1, 1, true)
+    let changed = current(1, 2, true)
+    let expired = active(42, 42, true)
+    let valid = active(41, 42, true)
+    assert horizon(30, 29) == 4
+    assert horizon(1, 5) == 1
+    assert horizon(2, 0) == 0
+    assert horizon(3, 2) == 2
+    assert !current(0, 0, true)
+    assert !current(1, 1, false)
+    assert !active(0, 1, false)
+    assert authorize(1, 1, true, true, false, fresh, valid).0
+    assert !authorize(1, 1, true, true, false, changed, valid).0
+    assert !authorize(1, 1, true, true, false, fresh, expired).0
+    assert !authorize(1, 1, true, false, false, fresh, valid).0
+}
+
+test "only bound local refusals restore an HK reservation" {
+    assert local_refusal(true, true, true, false)
+    assert !local_refusal(false, true, true, false)
+    assert !local_refusal(true, false, true, false)
+    assert !local_refusal(true, true, false, false)
+    assert !local_refusal(true, true, true, true)
+}
+
+test "quality does not grant access" {
+    let top: u32 = 4294967295
+    assert quality_tier(3, 3) == 1
+    assert quality_tier(2, 4) == 1
+    assert quality_tier(3, 4) == 2
+    assert quality_tier(1, 4) == 0
+    assert quality_tier(top, top) == 2
+    assert quality_tier(top, 0) == 1
+    assert !eligible_route(true, false, true, true, true)
+    assert !eligible_route(false, true, true, false, true)
+    assert !eligible_route(true, true, false, true, true)
+    assert !eligible_route(true, true, true, true, false)
+    assert eligible_route(false, false, true, true, true)
+}
+
+// `reservation_boundaries` in src/tests.rs: every limit, token count and flag.
+test "reservation boundaries" {
+    let limits: [u32; 6] = [0, 1, 2, 255, 256, std.u32.MAX]
+    let token_counts: [u32; 6] = [0, 1, 4095, 4096, 4097, std.u32.MAX]
+    assert limits.len() == 6
+    assert token_counts.len() == 6
+    let checked: u64 = 0
+    for n in limits {
+        for tokens in token_counts {
+            let flags: u32 = 0
+            while flags < 8 {
+                let exact = flags & 1 != 0
+                let priced = flags & 2 != 0
+                let halted = flags & 4 != 0
+                let accepted = n > 0 && tokens >= 1 && tokens <= 4096 && exact && priced && !halted
+                let debit: u32 = if accepted { 1 } else { 0 }
+                assert reserve(n, tokens, exact, priced, halted) == (accepted, n - debit)
+                flags += 1
+                checked += 1
+            }
+        }
+    }
+    assert checked == 288
+}

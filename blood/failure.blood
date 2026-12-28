@@ -1,0 +1,106 @@
+//! Checked-gateway failure responses with the stable x-hk-code/x-hk-stage headers.
+namespace rr.failure
+
+pub fn response(f: rr.Failure) -> rr.httpx.Response {
+    let status: u16 = 0
+    let code: str = ""
+    let stage: str = "refused"
+    let message: str = ""
+    let retry: Option<u64> = .None
+    match f {
+        rr.Failure.Denied => {
+            status = 401
+            code = "unauthorized"
+            message = "invalid client key"
+        },
+        rr.Failure.Invalid => {
+            status = 400
+            code = "invalid"
+            message = "expected a bounded zero-price request"
+        },
+        rr.Failure.TooLarge => {
+            status = 413
+            code = "too_large"
+            message = "request too large"
+        },
+        rr.Failure.Busy => {
+            status = 429
+            code = "busy"
+            message = "gateway busy"
+            retry = .Some(500)
+        },
+        rr.Failure.Rate { ms } => {
+            status = 429
+            code = "rate"
+            message = "local minute limit"
+            retry = .Some(ms)
+        },
+        rr.Failure.Stale => {
+            status = 409
+            code = "stale"
+            message = "refresh gateway planning data"
+        },
+        rr.Failure.Lease => {
+            status = 503
+            code = "lease"
+            message = "credential lease closed"
+        },
+        rr.Failure.Checker => {
+            status = 503
+            code = "checker"
+            message = "Rattle check unavailable or disagreed"
+        },
+        rr.Failure.Exhausted => {
+            status = 429
+            code = "exhausted"
+            message = "ledger request budget exhausted"
+        },
+        rr.Failure.Catalog => {
+            status = 503
+            code = "catalog"
+            message = "model catalog unavailable"
+        },
+        rr.Failure.Price => {
+            status = 503
+            code = "price"
+            message = "exact zero-price model unavailable"
+        },
+        rr.Failure.Halted => {
+            status = 503
+            code = "review"
+            message = "dispatch halted, review provider usage"
+        },
+        rr.Failure.Journal => {
+            status = 503
+            code = "journal"
+            stage = "unknown"
+            message = "ledger unavailable, dispatch halted"
+        },
+        rr.Failure.Unverified => {
+            status = 502
+            code = "unverified"
+            stage = "pending"
+            message = "unverified provider result, dispatch halted"
+        },
+    }
+    let err = std.json.object()
+    if retry is .Some(ms) {
+        err.push("retry_after_ms", rr.wire.vu64(ms))
+    } else {
+        err.push("retry_after_ms", rr.wire.vnull())
+    }
+    err.push("stage", rr.wire.vstr(stage))
+    err.push("code", rr.wire.vstr(code))
+    err.push("message", rr.wire.vstr(message))
+    let root = std.json.object()
+    root.push("error", rr.wire.vobj(move err))
+    let body = rr.wire.vobj(move root).encode()
+    let r = rr.httpx.json_response(status, body)
+    rr.httpx.add_header(mut r, "x-hk-code", code)
+    rr.httpx.add_header(mut r, "x-hk-stage", stage)
+    if retry is .Some(ms) {
+        rr.httpx.add_header(mut r, "retry-after", "${(ms + 999) / 1000}")
+        rr.httpx.add_header(mut r, "x-hk-retry-ms", "$ms")
+    }
+    r
+}

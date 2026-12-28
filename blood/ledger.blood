@@ -1,0 +1,221 @@
+//! Locked, fixed-length local journal. D is durable before a POST, Z before
+//! publication. A missing Z survives both cancellation and process death.
+namespace rr.ledger
+
+const INVALID: str = "invalid ledger, check permissions, model, budget and journal"
+const UNAVAILABLE: str = "cannot open private ledger, check RR_LEDGER or create a new ledger with 'rr init'"
+
+pub struct Ledger {
+    pub lock_fd: i32
+    pub path: str
+    pub image: Vec<u8>
+    pub next: u64
+    pub remaining: u32
+    pub halted: bool
+}
+
+// --- Ledger -----------------------------------------------------------------
+
+pub fn init(path: str, model: str, limit: u32) needs { std.sys.Fs, std.os.Libc } fails { rr.Err } {
+    let _ledger = acquire(path, model, limit, true)?
+    close(move _ledger)
+}
+
+pub fn open(path: str, model: str, limit: u32) -> Ledger needs { std.sys.Fs, std.os.Libc } fails { rr.Err } {
+    acquire(path, model, limit, false)?
+}
+
+priv fn acquire(path: str, model: str, limit: u32, create: bool) -> Ledger needs { std.sys.Fs, std.os.Libc } fails { rr.Err } {
+    rr.validate_budget(model, limit)?
+    let .Some(parent) = rr.fsx.private_dir(path) else {
+        fail rr.Err { msg: "ledger requires an absolute path in a private 0700 directory on Unix" }
+    }
+    if !create && !rr.fsx.check_file(path, .None) {
+        fail rr.Err { msg: UNAVAILABLE }
+    }
+    let .Some(raw) = rr.fsx.open_raw(path, create) else {
+        if create {
+            fail rr.Err { msg: "cannot create ledger, existing files are never reset" }
+        } else {
+            fail rr.Err { msg: UNAVAILABLE }
+        }
+    }
+    if !rr.fsx.lock_exclusive(raw) {
+        rr.fsx.close_raw(raw)
+        fail rr.Err { msg: "cannot lock ledger, check for another gateway" }
+    }
+    if !rr.fsx.check_file(path, .Some(raw)) {
+        rr.fsx.close_raw(raw)
+        fail rr.Err { msg: INVALID }
+    }
+    let header = "HK1 $limit $model\n"
+    let total = header.len() + 2 * limit.to_u64()
+    let mut_image: Vec<u8> = Vec.filled<u8>(total, '.')
+    if create {
+        for i in 0..header.len() {
+            mut_image[i] = header.byte(i)
+        }
+        if !rr.fsx.raw_write_all(raw, mut_image) || !rr.fsx.raw_sync(raw) || !rr.fsx.sync_dir(parent) {
+            rr.fsx.close_raw(raw)
+            fail rr.Err { msg: "cannot persist new ledger" }
+        }
+    }
+    let .Some(size) = rr.fsx.raw_size(raw) else {
+        rr.fsx.close_raw(raw)
+        fail rr.Err { msg: INVALID }
+    }
+    if size != total {
+        rr.fsx.close_raw(raw)
+        fail rr.Err { msg: INVALID }
+    }
+    let .Some(image) = rr.fsx.raw_read_exact(raw, total) else {
+        rr.fsx.close_raw(raw)
+        fail rr.Err { msg: INVALID }
+    }
+    let hb: [u8] = header
+    if !std.bytes.starts_with(image, hb) {
+        rr.fsx.close_raw(raw)
+        fail rr.Err { msg: INVALID }
+    }
+    let events = image[header.len()..]
+    let (valid, remaining, halted) = policy.replay(limit, events)
+    if !valid {
+        rr.fsx.close_raw(raw)
+        fail rr.Err { msg: INVALID }
+    }
+    let next = header.len() + leading_events(events)
+    Ledger {
+        lock_fd: raw,
+        path: path.clone(),
+        image: move image,
+        next,
+        remaining,
+        halted,
+    }
+}
+
+priv fn leading_events(events: [u8]) -> u64 {
+    let n: u64 = 0
+    while n < events.len() && events[n] != '.' {
+        n += 1
+    }
+    n
+}
+
+pub fn close(move l: Ledger) needs { std.sys.Fs } {
+    rr.fsx.close_raw(l.lock_fd)
+}
+
+pub fn remaining(l: Ledger) -> u32 {
+    l.remaining
+}
+
+pub fn halted(l: Ledger) -> bool {
+    l.halted
+}
+
+pub fn state(l: Ledger) -> str {
+    if l.halted {
+        "review"
+    } else if l.remaining == 0 {
+        "exhausted"
+    } else {
+        "ready"
+    }
+}
+
+pub fn status_json(l: Ledger, model: str, limit: u32) -> std.json.Value {
+    let debited = limit - l.remaining
+    let settled = debited - (if l.halted { 1 } else { 0 })
+    let o = std.json.object()
+    o.push("model", rr.wire.vstr(model))
+    o.push("limit", rr.wire.vu64(limit.to_u64()))
+    o.push("state", rr.wire.vstr(state(l)))
+    o.push("remaining", rr.wire.vu64(l.remaining.to_u64()))
+    o.push("debited", rr.wire.vu64(debited.to_u64()))
+    o.push("settled", rr.wire.vu64(settled.to_u64()))
+    o.push("pending", rr.wire.vb(l.halted))
+    if l.halted {
+        o.push("pending_ordinal", rr.wire.vu64(debited.to_u64()))
+    } else {
+        o.push("pending_ordinal", rr.wire.vnull())
+    }
+    rr.wire.vobj(move o)
+}
+
+pub fn ready(l: Ledger) fails { rr.Failure } {
+    if l.halted {
+        fail rr.Failure.Halted
+    } else if l.remaining == 0 {
+        fail rr.Failure.Exhausted
+    }
+}
+
+pub fn preflight(mut l: Ledger) needs { std.sys.Fs, std.os.Libc } fails { rr.Failure } {
+    ready(l)?
+    if !check_snapshot(l) {
+        l.halted = true
+        fail rr.Failure.Journal
+    }
+}
+
+pub fn begin(mut l: Ledger, tokens: u32, exact: bool, priced: bool) needs { std.sys.Fs, std.os.Libc } fails { rr.Failure } {
+    ready(l)?
+    let (admit, left) = policy.reserve(l.remaining, tokens, exact, priced, l.halted)
+    if !admit {
+        fail rr.Failure.Price
+    }
+    record(mut l, 'D')?
+    if l.remaining != left || !l.halted {
+        l.halted = true
+        fail rr.Failure.Journal
+    }
+}
+
+pub fn settle(mut l: Ledger, answer: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.os.Libc } fails { rr.Failure } {
+    record(mut l, 'Z')?
+    answer.clone()
+}
+
+pub fn record(mut l: Ledger, event: u8) needs { std.sys.Fs, std.os.Libc } fails { rr.Failure } {
+    let (legal, left, pending) = policy.step(l.remaining, l.halted, event)
+    // Any I/O failure must block this process, even when no byte was written.
+    l.halted = true
+    if !legal || l.image[l.next] != '.' {
+        fail rr.Failure.Journal
+    }
+    if !persist(mut l, event) {
+        fail rr.Failure.Journal
+    }
+    l.next += 1
+    l.remaining = left
+    l.halted = pending
+}
+
+priv fn persist(mut l: Ledger, event: u8) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if !check_snapshot(l) {
+        return false
+    }
+    if !rr.fsx.raw_write_at(l.lock_fd, l.next, [event]) {
+        return false
+    }
+    if !rr.fsx.raw_sync(l.lock_fd) {
+        return false
+    }
+    l.image[l.next] = event
+    check_snapshot(l)
+}
+
+pub fn check_snapshot(l: Ledger) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if !rr.fsx.check_file(l.path, .Some(l.lock_fd)) {
+        return false
+    }
+    let .Some(size) = rr.fsx.raw_size(l.lock_fd) else { return false }
+    if size != l.image.len() {
+        return false
+    }
+    let .Some(bytes) = rr.fsx.raw_read_exact(l.lock_fd, l.image.len()) else {
+        return false
+    }
+    std.bytes.eq(bytes, l.image)
+}

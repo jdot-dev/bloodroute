@@ -1,0 +1,828 @@
+//! Only function definitions and text cross the chat boundary. RR never
+//! executes tools or accepts an endpoint, provider hint or key from a client.
+namespace rr.routes_chat
+
+pub struct Call {
+    pub id: str
+    pub kind: str
+    pub name: str
+    pub arguments: str,
+}
+
+pub struct Message {
+    pub role: str
+    pub content: Option<str>
+    pub tool_call_id: Option<str>
+    pub tool_calls: Option<Vec<Call>>
+}
+
+pub struct Definition {
+    pub name: str
+    pub description: Option<str>
+    pub parameters: Option<std.json.Value>
+    pub strict: Option<bool>
+}
+
+pub struct Tool {
+    pub kind: str
+    pub function: Definition
+}
+
+pub struct StreamOptions {
+    pub include_usage: bool
+}
+
+pub struct ChatInput {
+    pub model: str
+    pub messages: Vec<Message>
+    pub max_tokens: u32
+    pub temperature: Option<f64>
+    pub stream: bool
+    pub stream_options: Option<StreamOptions>
+    pub tools: Option<Vec<Tool>>
+    pub tool_choice: Option<std.json.Value>
+    pub n: Option<u8>
+}
+
+@derive(Copy)
+pub struct Needs {
+    pub tokens: u32
+    pub bytes: u64
+    pub stream: bool
+    pub tools: bool
+    pub high_temperature: bool,
+}
+
+pub fn default_tokens() -> u32 {
+    384
+}
+
+pub fn valid_call_id(id: str) -> bool {
+    if id.len() < 1 || id.len() > 256 {
+        return false
+    }
+    for i in 0..id.len() {
+        if !rr.ascii_graphic(id.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn opt_str(o: rr.wire.Obj, key: str) -> Option<Option<str>> {
+    if rr.wire.has_field(o, key) {
+        let v = rr.wire.get_field(o, key)?
+        if v.is_null() {
+            return .Some(.None)
+        }
+        .Some(.Some(v.as_str()?))
+    } else {
+        .Some(.None)
+    }
+}
+
+fn parse_call(v: std.json.Value) -> Option<Call> {
+    let o = rr.wire.obj_of(v)?
+    if !rr.wire.unique_known(o, ["id", "type", "function"]) {
+        return .None
+    }
+    let id = rr.wire.get_field(o.clone(), "id")?.as_str()?
+    let kind = rr.wire.get_field(o.clone(), "type")?.as_str()?
+    let fo = rr.wire.obj_of(rr.wire.get_field(o, "function")?)?
+    if !rr.wire.unique_known(fo, ["name", "arguments"]) {
+        return .None
+    }
+    let name = rr.wire.get_field(fo.clone(), "name")?.as_str()?
+    let arguments = rr.wire.get_field(fo, "arguments")?.as_str()?
+    .Some(Call { id, kind, name, arguments })
+}
+
+fn parse_message(v: std.json.Value) -> Option<Message> {
+    let o = rr.wire.obj_of(v)?
+    if !rr.wire.strict_shape(o, ["role", "content", "tool_call_id", "tool_calls"], ["role"]) {
+        return .None
+    }
+    let role = rr.wire.get_field(o.clone(), "role")?.as_str()?
+    let content = opt_str(o.clone(), "content")?
+    let tool_call_id = opt_str(o.clone(), "tool_call_id")?
+    let tool_calls: Option<Vec<Call>> = if rr.wire.has_field(o.clone(), "tool_calls") {
+        let tv = rr.wire.get_field(o.clone(), "tool_calls")?
+        if tv.is_null() {
+            .None
+        } else {
+            let arr = rr.wire.arr_of(tv)?
+            let calls: Vec<Call> = []
+            for cv in arr {
+                calls.push(parse_call(cv)?)
+            }
+            .Some(calls)
+        }
+    } else {
+        .None
+    }
+    .Some(Message { role, content, tool_call_id, tool_calls })
+}
+
+fn parse_definition(v: std.json.Value) -> Option<Definition> {
+    let o = rr.wire.obj_of(v)?
+    if !rr.wire.strict_shape(o, ["name", "description", "parameters", "strict"], ["name"]) {
+        return .None
+    }
+    let name = rr.wire.get_field(o.clone(), "name")?.as_str()?
+    let description = opt_str(o.clone(), "description")?
+    let parameters: Option<std.json.Value> = if rr.wire.has_field(o.clone(), "parameters") {
+        let pv = rr.wire.get_field(o.clone(), "parameters")?
+        if pv.is_null() { .None } else { .Some(pv) }
+    } else {
+        .None
+    }
+    let strict: Option<bool> = if rr.wire.has_field(o.clone(), "strict") {
+        let sv = rr.wire.get_field(o, "strict")?
+        if sv.is_null() { .None } else { .Some(sv.as_bool()?) }
+    } else {
+        .None
+    }
+    .Some(Definition { name, description, parameters, strict })
+}
+
+fn parse_tool(v: std.json.Value) -> Option<Tool> {
+    let o = rr.wire.obj_of(v)?
+    if !rr.wire.strict_shape(o, ["type", "function"], ["type", "function"]) {
+        return .None
+    }
+    let kind = rr.wire.get_field(o.clone(), "type")?.as_str()?
+    let function = parse_definition(rr.wire.get_field(o, "function")?)?
+    .Some(Tool { kind, function })
+}
+
+pub fn parse_chat(bytes: [u8]) -> Option<ChatInput> {
+    let root = rr.wire.parse_value(bytes)?
+    let o = rr.wire.obj_of(root)?
+    if !rr.wire.strict_shape(
+        o,
+        ["model", "messages", "max_tokens", "max_completion_tokens", "temperature", "stream", "stream_options", "tools", "tool_choice", "n"],
+        ["model", "messages"],
+    ) {
+        return .None
+    }
+    let model = rr.wire.get_field(o.clone(), "model")?.as_str()?
+    let mvals = rr.wire.arr_of(rr.wire.get_field(o.clone(), "messages")?)?
+    let messages: Vec<Message> = []
+    for m in mvals {
+        messages.push(parse_message(m)?)
+    }
+    let has_mt = rr.wire.has_field(o.clone(), "max_tokens")
+    let has_mct = rr.wire.has_field(o.clone(), "max_completion_tokens")
+    if has_mt && has_mct {
+        return .None
+    }
+    let max_tokens: u32 = if has_mt || has_mct {
+        let key = if has_mt { "max_tokens" } else { "max_completion_tokens" }
+        let v = rr.wire.get_field(o.clone(), key)?.as_u64()?
+        if v > std.u32.MAX { return .None }
+        v.to_u32()
+    } else {
+        default_tokens()
+    }
+    let temperature: Option<f64> = if rr.wire.has_field(o.clone(), "temperature") {
+        let tv = rr.wire.get_field(o.clone(), "temperature")?
+        if tv.is_null() { .None } else { .Some(tv.as_f64()?) }
+    } else {
+        .None
+    }
+    let stream: bool = if rr.wire.has_field(o.clone(), "stream") {
+        rr.wire.get_field(o.clone(), "stream")?.as_bool()?
+    } else {
+        false
+    }
+    let stream_options: Option<StreamOptions> = if rr.wire.has_field(o.clone(), "stream_options") {
+        let sv = rr.wire.get_field(o.clone(), "stream_options")?
+        if sv.is_null() {
+            .None
+        } else {
+            let so = rr.wire.obj_of(sv)?
+            if !rr.wire.strict_shape(so, ["include_usage"], ["include_usage"]) {
+                return .None
+            }
+            let include_usage = rr.wire.get_field(so, "include_usage")?.as_bool()?
+            .Some(StreamOptions { include_usage })
+        }
+    } else {
+        .None
+    }
+    let tools: Option<Vec<Tool>> = if rr.wire.has_field(o.clone(), "tools") {
+        let tv = rr.wire.get_field(o.clone(), "tools")?
+        if tv.is_null() {
+            .None
+        } else {
+            let arr = rr.wire.arr_of(tv)?
+            let out: Vec<Tool> = []
+            for item in arr {
+                out.push(parse_tool(item)?)
+            }
+            .Some(out)
+        }
+    } else {
+        .None
+    }
+    let tool_choice: Option<std.json.Value> = if rr.wire.has_field(o.clone(), "tool_choice") {
+        let cv = rr.wire.get_field(o.clone(), "tool_choice")?
+        if cv.is_null() { .None } else { .Some(cv) }
+    } else {
+        .None
+    }
+    let n: Option<u8> = if rr.wire.has_field(o.clone(), "n") {
+        let nv = rr.wire.get_field(o, "n")?
+        if nv.is_null() {
+            .None
+        } else {
+            let x = nv.as_u64()?
+            if x > std.u8.MAX { return .None }
+            .Some(x.to_u8())
+        }
+    } else {
+        .None
+    }
+    .Some(ChatInput {
+        model,
+        messages,
+        max_tokens,
+        temperature,
+        stream,
+        stream_options,
+        tools,
+        tool_choice,
+        n,
+    })
+}
+
+pub fn mismatch(n: Needs, t: rr.routes_config.Target, api: rr.routes_config.Api) -> Option<str> {
+    if n.tokens > t.max_tokens {
+        .Some("output_limit".clone())
+    } else {
+        let max_in = if t.max_input_bytes is .Some(x) { x } else { rr.BODY_LIMIT }
+        if n.bytes > max_in {
+            .Some("input_limit".clone())
+        } else if n.stream && !t.stream {
+            .Some("stream_unsupported".clone())
+        } else if n.tools && !t.tools {
+            .Some("tools_unsupported".clone())
+        } else if n.high_temperature && api is .Anthropic {
+            .Some("temperature_unsupported".clone())
+        } else {
+            .None
+        }
+    }
+}
+
+pub fn tool_names(chat: ChatInput) -> Vec<str> {
+    let out: Vec<str> = []
+    if chat.tool_choice is .Some(c) {
+        if c.as_str() is .Some(s) && s == "none" {
+            return out
+        }
+    }
+    let named: Option<str> = if chat.tool_choice is .Some(c) {
+        path_str(c, ["function", "name"])
+    } else {
+        .None
+    }
+    if chat.tools is .Some(tools) {
+        for t in tools {
+            let name = t.function.name
+            if named is .Some(n) {
+                if n == name {
+                    out.push(name.clone())
+                }
+            } else {
+                out.push(name.clone())
+            }
+        }
+    }
+    out
+}
+
+fn path_str(v: std.json.Value, path: [str]) -> Option<str> {
+    let cur = v.clone()
+    for key in path {
+        let .Some(next) = cur.get_view(key) else {
+            return .None
+        }
+        cur = next.to_owned()
+    }
+    cur.as_str()
+}
+
+fn call_valid(c: Call) -> bool {
+    c.kind == "function" && valid_call_id(c.id) && rr.valid_id(c.name)
+}
+
+pub fn needs_of(chat: ChatInput, bytes: u64) -> Option<Needs> {
+    if !rr.valid_id(chat.model)
+        || chat.max_tokens < 1 || chat.max_tokens > 65536
+    {
+        return .None
+    }
+    if chat.n is .Some(n) && n != 1 {
+        return .None
+    }
+    if chat.stream_options is .Some(_) && !chat.stream {
+        return .None
+    }
+    if chat.temperature is .Some(t) && !(t >= 0.0 && t <= 2.0) {
+        return .None
+    }
+    if chat.messages.len() < 1 || chat.messages.len() > 128 {
+        return .None
+    }
+    let last = chat.messages[chat.messages.len() - 1]
+    if !(last.role == "user" || last.role == "tool") {
+        return .None
+    }
+    let tools = chat.tools is .Some(_)
+    let pending: Vec<str> = []
+    for i in 0..chat.messages.len() {
+        let m = chat.messages[i]
+        let calls = m.tool_calls is .Some(_)
+        let ok_role = m.role == "user" || m.role == "assistant" || m.role == "system" || m.role == "tool"
+        if !ok_role
+            || (m.role == "system" && i != 0)
+            || ((m.role == "tool") != (m.tool_call_id is .Some(_)))
+            || (m.role != "tool" && pending.len() > 0)
+            || (calls && m.role != "assistant")
+        {
+            return .None
+        }
+        if m.tool_call_id is .Some(id) {
+            if !remove_str(mut pending, id) {
+                return .None
+            }
+        }
+        if !calls {
+            let content_ok = if m.content is .Some(c) { c.trim().len() > 0 } else { false }
+            if !content_ok {
+                return .None
+            }
+        }
+        if calls || m.role == "tool" {
+            tools = true
+        }
+        if m.tool_calls is .Some(v) {
+            if v.len() < 1 || v.len() > 128 {
+                return .None
+            }
+            for c in v {
+                if !call_valid(c) || !insert_unique(mut pending, c.id) {
+                    return .None
+                }
+            }
+        }
+    }
+    if pending.len() > 0 {
+        return .None
+    }
+    if chat.tools is .Some(defs) {
+        if defs.len() < 1 || defs.len() > 128 {
+            return .None
+        }
+        let names: Vec<str> = []
+        for t in defs {
+            if t.kind != "function" || !rr.valid_id(t.function.name) || rr.wire.in_list(names, t.function.name) {
+                return .None
+            }
+            if t.function.parameters is .Some(p) && !p.is_object() {
+                return .None
+            }
+            names.push(t.function.name.clone())
+        }
+    }
+    if chat.tool_choice is .Some(choice) {
+        let .Some(defs) = chat.tools else {
+            return .None
+        }
+        let named = try_named_choice(choice, defs)
+        let simple = if choice.as_str() is .Some(s) { s == "auto" || s == "none" || s == "required" } else { false }
+        if !named && !simple {
+            return .None
+        }
+    }
+    .Some(Needs {
+        tokens: chat.max_tokens,
+        bytes,
+        stream: chat.stream,
+        tools,
+        high_temperature: chat.temperature is .Some(t) && t > 1.0,
+    })
+}
+
+fn remove_str(mut xs: Vec<str>, x: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == x {
+            let _ = xs.remove(i) ?? ""
+            return true
+        }
+    }
+    false
+}
+
+fn insert_unique(mut xs: Vec<str>, x: str) -> bool {
+    for y in xs {
+        if y == x {
+            return false
+        }
+    }
+    xs.push(x.clone())
+    true
+}
+
+fn try_named_choice(choice: std.json.Value, defs: Vec<Tool>) -> bool {
+    let .Some(co) = rr.wire.obj_of(choice) else {
+        return false
+    }
+    if co.keys.len() != 2 {
+        return false
+    }
+    let .Some(tv) = rr.wire.get_field(co.clone(), "type") else {
+        return false
+    }
+    let .Some(ts) = tv.as_str() else {
+        return false
+    }
+    if ts != "function" {
+        return false
+    }
+    let .Some(fv) = rr.wire.get_field(co.clone(), "function") else {
+        return false
+    }
+    let .Some(fo) = rr.wire.obj_of(fv) else {
+        return false
+    }
+    if fo.keys.len() != 1 {
+        return false
+    }
+    let .Some(nv) = rr.wire.get_field(fo, "name") else {
+        return false
+    }
+    let .Some(name) = nv.as_str() else {
+        return false
+    }
+    for t in defs {
+        if t.function.name == name {
+            return true
+        }
+    }
+    false
+}
+
+fn call_value(c: Call) -> std.json.Value {
+    let fo = std.json.object()
+    fo.push("name", rr.wire.vstr(c.name))
+    fo.push("arguments", rr.wire.vstr(c.arguments))
+    let o = std.json.object()
+    o.push("id", rr.wire.vstr(c.id))
+    o.push("type", rr.wire.vstr(c.kind))
+    o.push("function", rr.wire.vobj(move fo))
+    rr.wire.vobj(move o)
+}
+
+fn definition_value(d: Definition) -> std.json.Value {
+    let o = std.json.object()
+    o.push("name", rr.wire.vstr(d.name))
+    if d.description is .Some(x) {
+        o.push("description", rr.wire.vstr(x))
+    }
+    if d.parameters is .Some(p) {
+        o.push("parameters", p.clone())
+    }
+    if d.strict is .Some(b) {
+        o.push("strict", rr.wire.vb(b))
+    }
+    rr.wire.vobj(move o)
+}
+
+fn tool_value(t: Tool) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", rr.wire.vstr(t.kind))
+    o.push("function", definition_value(t.function))
+    rr.wire.vobj(move o)
+}
+
+fn message_value(m: Message) -> std.json.Value {
+    let o = std.json.object()
+    o.push("role", rr.wire.vstr(m.role))
+    if m.content is .Some(c) {
+        o.push("content", rr.wire.vstr(c))
+    } else {
+        o.push("content", rr.wire.vnull())
+    }
+    if m.tool_call_id is .Some(id) {
+        o.push("tool_call_id", rr.wire.vstr(id))
+    }
+    if m.tool_calls is .Some(calls) {
+        let vals: Vec<std.json.Value> = []
+        for c in calls {
+            vals.push(call_value(c))
+        }
+        o.push("tool_calls", rr.wire.array_of(vals))
+    }
+    rr.wire.vobj(move o)
+}
+
+pub fn request_body(chat: ChatInput, t: rr.routes_config.Target, api: rr.routes_config.Api) -> std.json.Value {
+    let model = if api is .Checked { "openrouter/${t.model}" } else { t.model.clone() }
+    let anthropic_system = api is .Anthropic && chat.messages.len() > 0 && chat.messages[0].role == "system"
+    let msgs: Vec<std.json.Value> = []
+    let start_i: u64 = if anthropic_system { 1 } else { 0 }
+    for i in start_i..chat.messages.len() {
+        msgs.push(message_value(chat.messages[i]))
+    }
+    let o = std.json.object()
+    o.push("model", rr.wire.vstr(model))
+    o.push("messages", rr.wire.array_of(msgs))
+    o.push("stream", rr.wire.vb(chat.stream))
+    let mt_key = if t.completion_tokens { "max_completion_tokens" } else { "max_tokens" }
+    o.push(mt_key, rr.wire.vu64(chat.max_tokens.to_u64()))
+    if chat.temperature is .Some(temp) {
+        o.push("temperature", std.json.Value.from_f64(temp))
+    }
+    if api is .Checked {
+        let usage = std.json.object()
+        usage.push("include", rr.wire.vb(true))
+        o.push("usage", rr.wire.vobj(move usage))
+        let mp = std.json.object()
+        mp.push("prompt", rr.wire.vu64(0))
+        mp.push("completion", rr.wire.vu64(0))
+        mp.push("request", rr.wire.vu64(0))
+        let prov = std.json.object()
+        prov.push("allow_fallbacks", rr.wire.vb(false))
+        prov.push("max_price", rr.wire.vobj(move mp))
+        o.push("provider", rr.wire.vobj(move prov))
+    } else if api is .Anthropic {
+        if anthropic_system {
+            if chat.messages[0].content is .Some(c) {
+                o.push("system", rr.wire.vstr(c))
+            } else {
+                o.push("system", rr.wire.vnull())
+            }
+        }
+    } else {
+        if chat.tools is .Some(defs) {
+            let vals: Vec<std.json.Value> = []
+            for t2 in defs {
+                vals.push(tool_value(t2))
+            }
+            o.push("tools", rr.wire.array_of(vals))
+        }
+        if chat.tool_choice is .Some(c) {
+            o.push("tool_choice", c.clone())
+        }
+        if chat.stream_options is .Some(so) {
+            let sv = std.json.object()
+            sv.push("include_usage", rr.wire.vb(so.include_usage))
+            o.push("stream_options", rr.wire.vobj(move sv))
+        }
+    }
+    rr.wire.vobj(move o)
+}
+
+pub fn usage_value(raw: std.json.Value) -> Option<std.json.Value> {
+    let .Some(o) = rr.wire.obj_of(raw.clone()) else {
+        return .None
+    }
+    let input = rr.wire.get_field(o.clone(), "prompt_tokens")?.as_u64()?
+    let output = rr.wire.get_field(o.clone(), "completion_tokens")?.as_u64()?
+    if input > std.u64.MAX - output {
+        return .None
+    }
+    let total = input + output
+    if rr.wire.has_field(o.clone(), "total_tokens") {
+        let tv = rr.wire.get_field(o, "total_tokens")?
+        if tv.as_u64() is .Some(t) && t == total {
+        } else {
+            return .None
+        }
+    }
+    let out = std.json.object()
+    out.push("prompt_tokens", rr.wire.vu64(input))
+    out.push("completion_tokens", rr.wire.vu64(output))
+    out.push("total_tokens", rr.wire.vu64(total))
+    .Some(rr.wire.vobj(move out))
+}
+
+fn anthropic_reply(data: std.json.Value) -> Option<std.json.Value> {
+    let .Some(o) = rr.wire.obj_of(data.clone()) else {
+        return .None
+    }
+    let role = rr.wire.get_field(o.clone(), "role")?.as_str()?
+    let kind = rr.wire.get_field(o.clone(), "type")?.as_str()?
+    if role != "assistant" || kind != "message" {
+        return .None
+    }
+    let stop = rr.wire.get_field(o.clone(), "stop_reason")?.as_str()?
+    let finish = if stop == "end_turn" || stop == "stop_sequence" {
+        "stop"
+    } else if stop == "max_tokens" {
+        "length"
+    } else {
+        return .None
+    }
+    let content_val = rr.wire.get_field(o.clone(), "content")?
+    let blocks = rr.wire.arr_of(content_val)?
+    let text = ""
+    for b in blocks {
+        let .Some(bo) = rr.wire.obj_of(b) else {
+            return .None
+        }
+        let btype = rr.wire.get_field(bo.clone(), "type")?.as_str()?
+        if btype == "text" {
+            let t = rr.wire.get_field(bo, "text")?.as_str()?
+            text.push(t)
+        } else if btype == "thinking" || btype == "redacted_thinking" {
+            ()
+        } else {
+            return .None
+        }
+    }
+    if text.trim().len() == 0 {
+        return .None
+    }
+    let uval = rr.wire.get_field(o.clone(), "usage")?
+    let .Some(uo) = rr.wire.obj_of(uval) else {
+        return .None
+    }
+    let input = rr.wire.get_field(uo.clone(), "input_tokens")?.as_u64()?
+    for field in ["cache_creation_input_tokens", "cache_read_input_tokens"] {
+        if rr.wire.has_field(uo.clone(), field) {
+            let nv = rr.wire.get_field(uo.clone(), field)?
+            let n = nv.as_u64()?
+            if input > std.u64.MAX - n {
+                return .None
+            }
+            input += n
+        }
+    }
+    let output = rr.wire.get_field(uo, "output_tokens")?.as_u64()?
+    if input > std.u64.MAX - output {
+        return .None
+    }
+    let total = input + output
+    let usage = std.json.object()
+    usage.push("prompt_tokens", rr.wire.vu64(input))
+    usage.push("completion_tokens", rr.wire.vu64(output))
+    usage.push("total_tokens", rr.wire.vu64(total))
+    let msg = std.json.object()
+    msg.push("role", rr.wire.vstr("assistant"))
+    msg.push("content", rr.wire.vstr(text))
+    let choice = std.json.object()
+    choice.push("index", rr.wire.vu64(0))
+    choice.push("message", rr.wire.vobj(move msg))
+    choice.push("finish_reason", rr.wire.vstr(finish))
+    let body = std.json.object()
+    body.push("object", rr.wire.vstr("chat.completion"))
+    body.push("model", rr.wire.get_field(o.clone(), "model")?)
+    body.push("choices", rr.wire.array_of([rr.wire.vobj(move choice)]))
+    body.push("usage", rr.wire.vobj(move usage))
+    .Some(rr.wire.vobj(move body))
+}
+
+pub fn reply(chat: ChatInput, bytes: [u8], t: rr.routes_config.Target, api: rr.routes_config.Api) -> Option<std.json.Value> {
+    if api is .Checked {
+        return rr.wire.verified_reply(bytes, t.model, chat.max_tokens)
+    }
+    let .Some(data) = rr.wire.parse_value(bytes) else {
+        return .None
+    }
+    let .Some(do_o) = rr.wire.obj_of(data.clone()) else {
+        return .None
+    }
+    if rr.wire.has_field(do_o.clone(), "error") {
+        return .None
+    }
+    let model = rr.wire.get_field(do_o.clone(), "model")?.as_str()?
+    if !rr.valid_route_model(model) {
+        return .None
+    }
+    if api is .Anthropic {
+        return anthropic_reply(data)
+    }
+    let choices_val = rr.wire.get_field(do_o.clone(), "choices")?
+    let choices = rr.wire.arr_of(choices_val)?
+    if choices.len() != 1 {
+        return .None
+    }
+    let .Some(only) = rr.wire.obj_of(choices[0].clone()) else {
+        return .None
+    }
+    if rr.wire.has_field(only.clone(), "error") {
+        return .None
+    }
+    let finish = rr.wire.get_field(only.clone(), "finish_reason")?.as_str()?
+    let msg_val = rr.wire.get_field(only.clone(), "message")?
+    if msg_val.is_object() == false {
+        return .None
+    }
+    let .Some(msg_o) = rr.wire.obj_of(msg_val.clone()) else {
+        return .None
+    }
+    let role = rr.wire.get_field(msg_o.clone(), "role")
+    if role is .None {
+        return .None
+    }
+    if role is .Some(rv) {
+        if rv.as_str() is .None || rv.as_str() != .Some("assistant") {
+            return .None
+        }
+    }
+    let content_val = rr.wire.get_field(msg_o.clone(), "content")
+    let content_opt: Option<str> = if content_val is .Some(cv) { cv.as_str() } else { .None }
+    let message = std.json.object()
+    message.push("role", rr.wire.vstr("assistant"))
+    if content_opt is .Some(c) {
+        message.push("content", rr.wire.vstr(c))
+    } else {
+        message.push("content", rr.wire.vnull())
+    }
+    if finish == "tool_calls" {
+        let .Some(tcv) = rr.wire.get_field(msg_o.clone(), "tool_calls") else {
+            return .None
+        }
+        let calls_val = rr.wire.arr_of(tcv)?
+        if calls_val.len() < 1 || calls_val.len() > 128 {
+            return .None
+        }
+        let names = tool_names(chat)
+        let ids: Vec<str> = []
+        let calls: Vec<Call> = []
+        for cv in calls_val {
+            let c = parse_call(cv)?
+            if !call_valid(c) || rr.wire.in_list(ids, c.id) || !rr.wire.in_list(names, c.name) {
+                return .None
+            }
+            ids.push(c.id.clone())
+            calls.push(c)
+        }
+        let call_vals: Vec<std.json.Value> = []
+        for c in calls {
+            call_vals.push(call_value(c))
+        }
+        message.push("tool_calls", rr.wire.array_of(call_vals))
+    } else {
+        if !(finish == "stop" || finish == "length") {
+            return .None
+        }
+        let text_ok = if content_opt is .Some(c) { c.trim().len() > 0 } else { false }
+        if !text_ok {
+            return .None
+        }
+    }
+    let choice = std.json.object()
+    choice.push("index", rr.wire.vu64(0))
+    choice.push("message", rr.wire.vobj(move message))
+    choice.push("finish_reason", rr.wire.vstr(finish))
+    let body = std.json.object()
+    body.push("object", rr.wire.vstr("chat.completion"))
+    body.push("model", rr.wire.vstr(model))
+    body.push("choices", rr.wire.array_of([rr.wire.vobj(move choice)]))
+    let usage_raw = rr.wire.get_field(do_o.clone(), "usage")
+    if usage_raw is .Some(uv) && !uv.is_null() {
+        let .Some(u) = usage_value(uv) else {
+            return .None
+        }
+        body.push("usage", u)
+    }
+    .Some(rr.wire.vobj(move body))
+}
+
+pub fn model_matches(bytes: [u8], expected: Option<str>) -> bool {
+    let .Some(want) = expected else {
+        return true
+    }
+    let start: u64 = 0
+    while start < bytes.len() && is_ascii_ws(bytes[start]) {
+        start += 1
+    }
+    if start >= bytes.len() || bytes[start] != '{' {
+        return false
+    }
+    let .Some(v) = rr.wire.parse_value(bytes) else {
+        return false
+    }
+    let .Some(o) = rr.wire.obj_of(v) else {
+        return false
+    }
+    if !rr.wire.unique_known(o, ["model"]) {
+        return false
+    }
+    let .Some(mv) = rr.wire.get_field(o, "model") else {
+        return false
+    }
+    if mv.as_str() is .Some(m) {
+        m == want
+    } else {
+        false
+    }
+}
+
+fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
+}

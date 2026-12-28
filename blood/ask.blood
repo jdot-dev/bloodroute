@@ -1,0 +1,390 @@
+//! One-shot loopback client. Only the server holds a provider key or opens a ledger.
+namespace rr.ask
+
+const HELP: str = """
+Usage: rr ask [--route ID] [--system-file PATH] [--json] < prompt.txt
+
+Read the user message from stdin. Optionally send a system message first
+from a regular file. Use nonempty UTF-8 cleared for all target providers.
+The complete JSON request must fit in 128 KiB.
+Supply the listener's RR_CLIENT_KEY and optionally RR_MAX_TOKENS (default 384).
+By default set RR_MODEL to vendor/model:free for checked OpenRouter on RR_PORT
+20138. With --route ID use a named route on RR_PORT 20139. A named route can
+contact several providers and incur charges. Use --json for routing and usage.
+"""
+
+const UNCERTAIN: str = "no verified settlement. Check the gateway ledger before retrying"
+const UNKNOWN: str = "no confirmed reply. Check route state before retrying"
+const SYSTEM_INVALID: str = "expected a regular, nonempty UTF-8 file for --system-file"
+
+pub struct Settings {
+    pub model: str
+    pub key: str
+    pub port: u16
+    pub tokens: u32
+    pub routed: bool
+}
+
+pub fn load(route: Option<str>) -> Settings needs { std.sys.Env } fails { rr.Err } {
+    let routed = route is .Some(_)
+    let model: str = ""
+    if route is .Some(id) {
+        if !rr.valid_id(id) {
+            fail rr.Err { msg: "invalid route ID" }
+        }
+        model = id.clone()
+    } else {
+        let .Some(m) = std.sys.Env.var("RR_MODEL") else {
+            fail rr.Err { msg: "RR_MODEL" }
+        }
+        rr.validate_model(m)?
+        model = m
+    }
+    let .Some(key) = std.sys.Env.var("RR_CLIENT_KEY") else {
+        fail rr.Err { msg: "RR_CLIENT_KEY" }
+    }
+    let default_port = if routed { rr.ROUTED_PORT } else { rr.DEFAULT_PORT }
+    let port = rr.config.number_u16("RR_PORT", default_port)?
+    let tokens = rr.config.number_u32("RR_MAX_TOKENS", 384)?
+    rr.validate_key(key)?
+    let max_tokens: u32 = if routed { 65536 } else { 4096 }
+    if port == 0 || tokens == 0 || tokens > max_tokens {
+        fail rr.Err { msg: "invalid RR_PORT or RR_MAX_TOKENS" }
+    }
+    Settings { model, key, port, tokens, routed }
+}
+
+pub fn read_system(path: str) -> str needs { std.sys.Fs, std.os.Libc } fails { rr.Err } {
+    let .Some(selected) = rr.fsx.lstat_of(path) else {
+        fail rr.Err { msg: SYSTEM_INVALID }
+    }
+    if !rr.fsx.is_regular(selected) {
+        fail rr.Err { msg: SYSTEM_INVALID }
+    }
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { .. } => fail rr.Err { msg: SYSTEM_INVALID },
+    }
+    let raw = std.os.into_raw(move fd)
+    let .Some(held) = rr.fsx.raw_fstat(raw) else {
+        rr.fsx.close_raw(raw)
+        fail rr.Err { msg: SYSTEM_INVALID }
+    }
+    let size_i = std.sys.stat_size(held)
+    if !rr.fsx.is_regular(held) || size_i <= 0 {
+        rr.fsx.close_raw(raw)
+        fail rr.Err { msg: SYSTEM_INVALID }
+    }
+    let size = size_i.to_u64()
+    let .Some(current) = rr.fsx.lstat_of(path) else {
+        rr.fsx.close_raw(raw)
+        fail rr.Err { msg: SYSTEM_INVALID }
+    }
+    if !rr.fsx.is_regular(current)
+        || std.sys.stat_dev(selected) != std.sys.stat_dev(held)
+        || std.sys.stat_ino(selected) != std.sys.stat_ino(held)
+        || std.sys.stat_dev(current) != std.sys.stat_dev(held)
+        || std.sys.stat_ino(current) != std.sys.stat_ino(held)
+    {
+        rr.fsx.close_raw(raw)
+        fail rr.Err { msg: SYSTEM_INVALID }
+    }
+    if size > rr.BODY_LIMIT {
+        rr.fsx.close_raw(raw)
+        fail rr.Err { msg: "system file exceeds 128 KiB" }
+    }
+    let acc = std.bytes.Bytes.new()
+    loop {
+        let .Some(got) = rr.fsx.raw_read_some(raw, mut acc, 65536) else {
+            rr.fsx.close_raw(raw)
+            fail rr.Err { msg: SYSTEM_INVALID }
+        }
+        if got == 0 {
+            break
+        }
+    }
+    rr.fsx.close_raw(raw)
+    let text = try {
+        std.text.from_utf8_slice(acc.view_of())?
+    } catch {
+        std.Malformed { .. } => fail rr.Err { msg: SYSTEM_INVALID },
+    }
+    if text.trim().len() == 0 || text.len() > rr.BODY_LIMIT {
+        fail rr.Err { msg: SYSTEM_INVALID }
+    }
+    text
+}
+
+fn messages(system: Option<str>, prompt: str) -> Vec<(str, str)> fails { rr.Err } {
+    if prompt.trim().len() == 0 {
+        fail rr.Err { msg: "expected a nonempty prompt" }
+    }
+    let out: Vec<(str, str)> = []
+    if system is .Some(s) {
+        if s.trim().len() == 0 {
+            fail rr.Err { msg: "expected a nonempty system message" }
+        }
+        out.push(("system".clone(), s.clone()))
+    }
+    out.push(("user".clone(), prompt.clone()))
+    out
+}
+
+fn bodies(msgs: Vec<(str, str)>) -> std.json.Value {
+    let vals: Vec<std.json.Value> = []
+    for m in msgs {
+        let o = std.json.object()
+        o.push("role", rr.wire.vstr(m.0))
+        o.push("content", rr.wire.vstr(m.1))
+        vals.push(rr.wire.vobj(move o))
+    }
+    rr.wire.array_of(vals)
+}
+
+fn checked_body(s: Settings, msgs: Vec<(str, str)>) -> std.json.Value {
+    let mp = std.json.object()
+    mp.push("request", rr.wire.vu64(0))
+    mp.push("prompt", rr.wire.vu64(0))
+    mp.push("completion", rr.wire.vu64(0))
+    let prov = std.json.object()
+    prov.push("allow_fallbacks", rr.wire.vb(false))
+    prov.push("max_price", rr.wire.vobj(move mp))
+    let usage = std.json.object()
+    usage.push("include", rr.wire.vb(true))
+    let o = std.json.object()
+    o.push("model", rr.wire.vstr("openrouter/${s.model}"))
+    o.push("messages", bodies(msgs))
+    o.push("max_tokens", rr.wire.vu64(s.tokens.to_u64()))
+    o.push("stream", rr.wire.vb(false))
+    o.push("usage", rr.wire.vobj(move usage))
+    o.push("provider", rr.wire.vobj(move prov))
+    rr.wire.vobj(move o)
+}
+
+fn routed_body(s: Settings, msgs: Vec<(str, str)>) -> std.json.Value {
+    let o = std.json.object()
+    o.push("model", rr.wire.vstr(s.model))
+    o.push("messages", bodies(msgs))
+    o.push("max_tokens", rr.wire.vu64(s.tokens.to_u64()))
+    o.push("stream", rr.wire.vb(false))
+    rr.wire.vobj(move o)
+}
+
+pub fn send(s: Settings, system: Option<str>, prompt: str) -> std.json.Value needs { http.Client } fails { rr.Err } {
+    let msgs = messages(system, prompt)?
+    let encoded = checked_body(s, msgs).encode()
+    if encoded.len() > rr.BODY_LIMIT {
+        fail rr.Err { msg: "encoded request exceeds 128 KiB" }
+    }
+    let url = "http://127.0.0.1:${s.port}/v1/chat/completions"
+    let authz = "Bearer ${s.key}"
+    let headers: [(str, str)] = [("content-type", "application/json"), ("authorization", authz)]
+    let response = post_checked(url, encoded, headers)?
+    verified(response, s)?
+}
+
+fn post_checked(url: str, body: str, headers: [(str, str)]) -> http.ClientResponse needs { http.Client } fails { rr.Err } {
+    match rr.httpc.post_local(url, body, headers, 75000, rr.ANSWER_LIMIT) {
+        rr.httpc.PostResult.ConnectFailed => fail rr.Err { msg: "cannot connect to the local rr listener" },
+        rr.httpc.PostResult.Failed => fail rr.Err { msg: UNCERTAIN },
+        rr.httpc.PostResult.Reply { status, headers, body } => {
+            http.ClientResponse {
+                status,
+                headers,
+                body,
+                method: http.Method.Post,
+                url: url.clone(),
+            }
+        },
+    }
+}
+
+pub fn verified(response: http.ClientResponse, s: Settings) -> std.json.Value fails { rr.Err } {
+    let stages = response.headers.get_all("x-hk-stage")
+    if stages.len() > 1 {
+        fail rr.Err { msg: UNCERTAIN }
+    }
+    let stage: Option<str> = if stages.len() == 1 { .Some(stages[0].clone()) } else { .None }
+    match (response.status, stage) {
+        (200, .Some(st)) if st == "settled" => (),
+        (401, .Some(st)) if st == "refused" => fail rr.Err { msg: "listener refused RR_CLIENT_KEY" },
+        (status, .Some(st)) if status >= 400 && status <= 599 && st == "refused" => {
+            fail rr.Err { msg: "gateway refused before dispatch. Check the lane status" }
+        },
+        _ => fail rr.Err { msg: UNCERTAIN },
+    }
+    let .Some(answer) = rr.wire.verified_reply(response.body, s.model, s.tokens) else {
+        fail rr.Err { msg: UNCERTAIN }
+    }
+    answer
+}
+
+fn path_str(v: std.json.Value, path: [str]) -> Option<std.json.Value> {
+    let cur = v.clone()
+    for key in path {
+        let .Some(next) = cur.get_view(key) else {
+            return .None
+        }
+        cur = next.to_owned()
+    }
+    .Some(cur)
+}
+
+pub fn route_ask(s: Settings, system: Option<str>, prompt: str) -> std.json.Value needs { http.Client } fails { rr.Err } {
+    let msgs = messages(system, prompt)?
+    let encoded = routed_body(s, msgs).encode()
+    if encoded.len() > rr.BODY_LIMIT {
+        fail rr.Err { msg: "encoded request exceeds 128 KiB" }
+    }
+    let url = "http://127.0.0.1:${s.port}/v1/chat/completions"
+    let authz = "Bearer ${s.key}"
+    let headers: [(str, str)] = [("content-type", "application/json"), ("authorization", authz)]
+    let response = match rr.httpc.post_local(url, encoded, headers, 500000, rr.ANSWER_LIMIT) {
+        rr.httpc.PostResult.ConnectFailed => fail rr.Err { msg: "cannot connect to the local rr listener" },
+        rr.httpc.PostResult.Failed => fail rr.Err { msg: UNKNOWN },
+        rr.httpc.PostResult.Reply { status, headers, body } => http.ClientResponse {
+            status,
+            headers,
+            body,
+            method: http.Method.Post,
+            url,
+        },
+    }
+    let stages = response.headers.get_all("x-rr-stage")
+    if stages.len() > 1 {
+        fail rr.Err { msg: UNKNOWN }
+    }
+    let stage: Option<str> = if stages.len() == 1 { .Some(stages[0].clone()) } else { .None }
+    match (response.status, stage) {
+        (200, .Some(st)) if st == "completed" => (),
+        (401, .Some(st)) if st == "refused" => fail rr.Err { msg: "listener refused RR_CLIENT_KEY" },
+        (404, .Some(st)) if st == "refused" => fail rr.Err { msg: "unknown route ID" },
+        (502, .Some(st)) if st == "pending" => {
+            if response.headers.get("x-rr-error") is .Some(err) && err == "unverified_upstream_model" {
+                fail rr.Err { msg: "upstream model unverified. Review the pending attempt before retrying" }
+            }
+            fail rr.Err { msg: UNKNOWN }
+        },
+        (status, .Some(st)) if status >= 400 && status <= 599 && st == "refused" => {
+            fail rr.Err { msg: "request refused. Check rr routes status" }
+        },
+        _ => fail rr.Err { msg: UNKNOWN },
+    }
+    let .Some(answer) = rr.wire.parse_value(response.body) else {
+        fail rr.Err { msg: UNKNOWN }
+    }
+    let route_ok = if path_str(answer.clone(), ["rr", "route"]) is .Some(v) && v.as_str() is .Some(r) {
+        r == s.model
+    } else {
+        false
+    }
+    let content_ok = if path_str(answer.clone(), ["choices", "message", "content"]) is .Some(_) {
+        // Index 0 of choices is checked explicitly below.
+        true
+    } else {
+        false
+    }
+    let .Some(choices) = path_str(answer.clone(), ["choices"]) else {
+        fail rr.Err { msg: UNKNOWN }
+    }
+    let has_first = choices.at_view(0) is .Some(_)
+    let first_ok = if choices.at_view(0) is .Some(first) {
+        path_str(first.to_owned(), ["message", "content"]) is .Some(c) && c.as_str() is .Some(_)
+    } else {
+        false
+    }
+    let _ = content_ok
+    if !route_ok || !has_first || !first_ok {
+        fail rr.Err { msg: UNKNOWN }
+    }
+    answer
+}
+
+pub fn ask(s: Settings, system: Option<str>, prompt: str) -> std.json.Value needs { http.Client } fails { rr.Err } {
+    if s.routed {
+        return route_ask(s, system, prompt)?
+    }
+    send(s, system, prompt)?
+}
+
+fn sanitize(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        let bad = (c < 32 && c != 10 && c != 9) || (c >= 127 && c <= 159)
+        if bad {
+            out.push_char(std.text.Char(0xFFFD))
+        } else {
+            out.push_char(std.text.Char(c))
+        }
+    }
+    out
+}
+
+pub fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.os.Libc, http.Client } fails { rr.Err } {
+    let as_json = false
+    let route: Option<str> = .None
+    let system_file: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--route" && route is .None {
+            if i + 1 >= args.len() {
+                fail rr.Err { msg: HELP }
+            }
+            i += 1
+            route = .Some(args[i].clone())
+        } else if flag == "--json" && !as_json {
+            as_json = true
+        } else if flag == "--system-file" && system_file is .None {
+            if i + 1 >= args.len() {
+                fail rr.Err { msg: HELP }
+            }
+            i += 1
+            let file = args[i]
+            if file.len() == 0 || file.starts_with("-") {
+                fail rr.Err { msg: HELP }
+            }
+            system_file = .Some(file.clone())
+        } else if (flag == "--help" || flag == "-h")
+            && !as_json && route is .None && system_file is .None && i + 1 == args.len()
+        {
+            rr.write_stdout("$HELP\n")?
+            return
+        } else {
+            fail rr.Err { msg: HELP }
+        }
+        i += 1
+    }
+    let settings = load(route)?
+    let system: Option<str> = if system_file is .Some(p) {
+        .Some(read_system(p)?)
+    } else {
+        .None
+    }
+    let prompt_bytes = rr.read_stdin_limited(rr.BODY_LIMIT + 1)?
+    let prompt = try {
+        std.text.from_utf8_slice(prompt_bytes)?
+    } catch {
+        std.Malformed { .. } => fail rr.Err { msg: "expected a UTF-8 prompt on stdin" },
+    }
+    let answer = ask(settings, system, prompt)?
+    if as_json {
+        let answer = rr.wire.sort_keys(move answer)
+        rr.write_stdout("${answer.encode()}\n")?
+        return
+    }
+    let .Some(choices) = path_str(answer.clone(), ["choices"]) else {
+        fail rr.Err { msg: UNCERTAIN }
+    }
+    let .Some(first) = choices.at_view(0) else {
+        fail rr.Err { msg: UNCERTAIN }
+    }
+    let .Some(content_val) = path_str(first.to_owned(), ["message", "content"]) else {
+        fail rr.Err { msg: UNCERTAIN }
+    }
+    let .Some(content) = content_val.as_str() else {
+        fail rr.Err { msg: UNCERTAIN }
+    }
+    rr.write_stdout("${sanitize(content)}\n")?
+}

@@ -1,0 +1,1059 @@
+//! Named route server: auth, planning, account budgets, upstream relays and SSE.
+namespace rr.routes_dispatch
+
+pub enum Failure {
+    Denied
+    Invalid
+    TooLarge
+    Unknown
+    Busy
+    Unavailable
+    Refused
+    Rejected
+    ModelMismatch
+    Pending
+    Storage
+}
+
+pub struct EngineState {
+    pub manifest: rr.routes_config.Manifest
+    pub allow_unpriced: bool
+    pub client_key: str
+    pub store: rr.routes_state.Store
+    pub checker: Option<rr.checker.Checker>
+}
+
+fn failure_detail(f: Failure) -> (u16, str, str) {
+    match f {
+        .Denied => (401, "unauthorized".clone(), "refused".clone()),
+        .Invalid => (400, "invalid_chat_request".clone(), "refused".clone()),
+        .TooLarge => (413, "request_too_large".clone(), "refused".clone()),
+        .Unknown => (404, "unknown_route".clone(), "refused".clone()),
+        .Busy => (429, "router_busy".clone(), "refused".clone()),
+        .Unavailable => (503, "no_eligible_target".clone(), "refused".clone()),
+        .Refused => (503, "upstream_refused".clone(), "refused".clone()),
+        .Rejected => (400, "upstream_rejected_request".clone(), "refused".clone()),
+        .ModelMismatch => (502, "unverified_upstream_model".clone(), "pending".clone()),
+        .Pending => (502, "review_pending_attempt".clone(), "pending".clone()),
+        .Storage => (503, "check_route_state_and_policy".clone(), "unknown".clone()),
+    }
+}
+
+pub fn failure_response(f: Failure) -> rr.httpx.Response {
+    let (status, reason, stage) = failure_detail(f)
+    let err = std.json.object()
+    err.push("message", rr.wire.vstr(reason))
+    err.push("code", rr.wire.vstr(reason))
+    err.push("stage", rr.wire.vstr(stage))
+    let root = std.json.object()
+    root.push("error", rr.wire.vobj(move err))
+    let r = rr.httpx.json_response(status, rr.wire.vobj(move root).encode())
+    rr.httpx.add_header(mut r, "x-rr-stage", stage)
+    rr.httpx.add_header(mut r, "x-rr-error", reason)
+    r
+}
+
+fn now_f() -> u64 needs { std.sys.Clock } fails { Failure } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 {
+        fail Failure.Storage
+    }
+    ns.to_u64() / 1_000_000_000
+}
+
+fn since_ms(start: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= start { (now - start) / 1_000_000 } else { 0 }
+}
+
+fn json_mime(req: rr.httpx.Request) -> bool {
+    let .Some(ct) = rr.httpx.header_first(req, "content-type") else {
+        return false
+    }
+    let semi = try {
+        ct.find(";")?
+    } catch {
+        std.NotFound { .. } => ct.len(),
+    }
+    std.text.eq_ignore_ascii_case(ct[..semi].trim(), "application/json")
+}
+
+
+/// GET only: query one upstream account's model list.
+pub fn catalog(account: rr.routes_config.Account) -> std.json.Value needs { http.Client, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { rr.Err } {
+    if (account.key_env is .Some(_) && account.key is .None)
+        || (account.lease is .Some(_) && !rr.routes_state.grant_active(account))
+    {
+        fail rr.Err { msg: "account key or lease unavailable" }
+    }
+    let url = "${account.base_url}/models"
+    let r0 = http.ClientRequest.get(url)
+        .with_timeout(req_timeout(12_000))
+        .with_max_response_bytes(rr.CATALOG_LIMIT)
+    let .Some(req) = apply_auth(r0, account) else {
+        fail rr.Err { msg: "model catalog unavailable" }
+    }
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        _ => fail rr.Err { msg: "model catalog unavailable" },
+    }
+    if resp.status != 200 {
+        fail rr.Err { msg: "model catalog unavailable" }
+    }
+    let .Some(root) = rr.wire.parse_value(resp.body) else {
+        fail rr.Err { msg: "model catalog unavailable" }
+    }
+    let .Some(o) = rr.wire.obj_of(root) else {
+        fail rr.Err { msg: "model catalog unavailable" }
+    }
+    let .Some(dv) = rr.wire.get_field(o.clone(), "data") else {
+        fail rr.Err { msg: "model catalog unavailable" }
+    }
+    let .Some(rows) = rr.wire.arr_of(dv) else {
+        fail rr.Err { msg: "model catalog unavailable" }
+    }
+    let ids: Vec<str> = []
+    for row in rows {
+        if rr.wire.obj_of(row.clone()) is .Some(ro) {
+            if rr.wire.get_field(ro, "id") is .Some(iv) {
+                if iv.as_str() is .Some(s) && rr.valid_route_model(s) {
+                    ids.push(s.clone())
+                }
+            }
+        }
+    }
+    ids.sort()
+    let unique: Vec<str> = []
+    for x in ids {
+        if unique.len() == 0 || unique[unique.len() - 1] != x {
+            unique.push(x.clone())
+        }
+    }
+    let models: Vec<std.json.Value> = []
+    for x in unique {
+        models.push(rr.wire.vstr(x))
+    }
+    let out = std.json.object()
+    out.push("account", rr.wire.vstr(account.id))
+    out.push("models", rr.wire.array_of(models))
+    if rr.wire.get_field(o, "has_more") is .Some(hm) && hm.as_bool() is .Some(b) {
+        out.push("has_more", rr.wire.vb(b))
+    } else {
+        out.push("has_more", rr.wire.vnull())
+    }
+    rr.wire.vobj(move out)
+}
+
+// --- Guards and plans -------------------------------------------------------
+
+fn authorized(st: EngineState, req: rr.httpx.Request) -> bool {
+    let vals = rr.httpx.header_all(req, "authorization")
+    if vals.len() != 1 {
+        return false
+    }
+    let v = vals[0]
+    if !v.starts_with("Bearer ") {
+        return false
+    }
+    let tb: [u8] = v[7..]
+    let kb: [u8] = st.client_key
+    rr.bytes_eq(tb, kb)
+}
+
+fn models_handler(state: std.sync.Shared<std.sync.Mutex<EngineState>>) -> rr.httpx.Response needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Failure } {
+    let opt = std.sync.Shared.with_mutex(state, { mut st =>
+        if st.store.failed {
+            return std.Option<std.json.Value>.None
+        }
+        let at_opt = try {
+            std.Option<u64>.Some(now_f()?)
+        } catch {
+            _ => std.Option<u64>.None,
+        }
+        let .Some(at) = at_opt else {
+            return std.Option<std.json.Value>.None
+        }
+        let data: Vec<std.json.Value> = []
+        for r in st.manifest.routes {
+            let route = rr.routes_config.clone_route(r)
+            let cands = rr.routes_plan.candidates(st.manifest, st.store.data, at, st.allow_unpriced, route, rr.routes_plan.default_needs(), st.store.live_ids.clone())
+            let eligible = false
+            for c in cands {
+                if c.blocked is .None {
+                    eligible = true
+                }
+            }
+            if eligible {
+                let o = std.json.object()
+                o.push("id", rr.wire.vstr(route.id))
+                o.push("object", rr.wire.vstr("model"))
+                o.push("created", rr.wire.vu64(0))
+                o.push("owned_by", rr.wire.vstr("rattleroute"))
+                o.push("access", rr.wire.vstr(rr.routes_config.access_name(route.access)))
+                data.push(rr.wire.vobj(move o))
+            }
+        }
+        let root = std.json.object()
+        root.push("object", rr.wire.vstr("list"))
+        root.push("data", rr.wire.array_of(data))
+        .Some(rr.wire.vobj(move root))
+    })
+    let .Some(value) = opt else {
+        fail Failure.Storage
+    }
+    rr.httpx.json_response(200, value.encode())
+}
+
+fn status_handler(state: std.sync.Shared<std.sync.Mutex<EngineState>>) -> rr.httpx.Response needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Failure } {
+    let opt = std.sync.Shared.with_mutex(state, { mut st =>
+        if st.store.failed {
+            return std.Option<std.json.Value>.None
+        }
+        let at_opt = try {
+            std.Option<u64>.Some(now_f()?)
+        } catch {
+            _ => std.Option<u64>.None,
+        }
+        let .Some(at) = at_opt else {
+            return std.Option<std.json.Value>.None
+        }
+        .Some(rr.routes_plan.status(st.manifest, st.store.data, at, st.allow_unpriced, st.store.live_ids.clone()))
+    })
+    let .Some(value) = opt else {
+        fail Failure.Storage
+    }
+    rr.httpx.json_response(200, value.encode())
+}
+
+pub enum ChoiceOutcome {
+    Chosen { account: rr.routes_config.Account, target: rr.routes_config.Target, permit: rr.routes_state.Permit }
+    Failed { failure: Failure }
+}
+
+fn choose(
+    mut st: EngineState,
+    route: rr.routes_config.Route,
+    need: rr.routes_chat.Needs,
+    tried: Vec<str>,
+) -> ChoiceOutcome needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    if st.store.failed {
+        return ChoiceOutcome.Failed { failure: Failure.Storage }
+    }
+    let at_opt = try {
+        std.Option<u64>.Some(now_f()?)
+    } catch {
+        _ => std.Option<u64>.None,
+    }
+    let .Some(at) = at_opt else {
+        return ChoiceOutcome.Failed { failure: Failure.Storage }
+    }
+    let cands = rr.routes_plan.candidates(st.manifest, st.store.data, at, st.allow_unpriced, route, need, st.store.live_ids.clone())
+    let picked: Option<rr.routes_plan.Candidate> = .None
+    for c in cands {
+        if c.blocked is .None && !rr.wire.in_list(tried, c.account.id) {
+            picked = .Some(rr.routes_plan.clone_candidate(c))
+            break
+        }
+    }
+    let .Some(cand) = picked else {
+        if tried.len() == 0 {
+            return ChoiceOutcome.Failed { failure: Failure.Unavailable }
+        }
+        return ChoiceOutcome.Failed { failure: Failure.Refused }
+    }
+    let permit_opt = try {
+        std.Option<rr.routes_state.Permit>.Some(rr.routes_state.reserve(mut st.store, rr.routes_config.clone_account(cand.account), at, st.checker)?)
+    } catch {
+        _ => std.Option<rr.routes_state.Permit>.None,
+    }
+    let .Some(permit) = permit_opt else {
+        return ChoiceOutcome.Failed { failure: Failure.Storage }
+    }
+    ChoiceOutcome.Chosen { account: cand.account, target: cand.target, permit }
+}
+
+fn finish_state(
+    state: std.sync.Shared<std.sync.Mutex<EngineState>>,
+    permit: rr.routes_state.Permit,
+    outcome: rr.routes_state.Outcome,
+) needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let ok = std.sync.Shared.with_mutex(state, { mut st =>
+        try {
+            rr.routes_state.finish(mut st.store, permit.account, permit.id, outcome)?
+            true
+        } catch {
+            rr.Err { .. } => false,
+        }
+    })
+    if !ok {
+        fail Failure.Storage
+    }
+}
+
+fn abandon_state(
+    state: std.sync.Shared<std.sync.Mutex<EngineState>>,
+    permit: rr.routes_state.Permit,
+) {
+    let _ = std.sync.Shared.with_mutex(state, { mut st =>
+        let kept: Vec<u64> = []
+        for i in 0..st.store.live_ids.len() {
+            let x = st.store.live_ids[i]
+            if x != permit.id {
+                kept.push(x)
+            }
+        }
+        st.store.live_ids = kept
+    })
+}
+
+fn complete_outcome(start_ns: u64, usage: std.json.Value) -> rr.routes_state.Outcome needs { std.sys.Clock } {
+    let tokens: Option<(u64, u64)> = .None
+    let .Some(uo) = rr.wire.obj_of(usage) else {
+        return rr.routes_state.Outcome.Done { ms: since_ms(start_ns), tokens }
+    }
+    if rr.wire.get_field(uo.clone(), "prompt_tokens") is .Some(pv) {
+        if rr.wire.get_field(uo, "completion_tokens") is .Some(cv) {
+            if pv.as_u64() is .Some(p) && cv.as_u64() is .Some(c) {
+                tokens = .Some((p, c))
+            }
+        }
+    }
+    rr.routes_state.Outcome.Done { ms: since_ms(start_ns), tokens }
+}
+
+// --- Upstream helpers -------------------------------------------------------
+
+fn retry_delay(headers: http.ClientHeaders, default: u64) -> u64 {
+    let .Some(raw) = headers.get("retry-after") else {
+        return if default < 1 { 1 } else { default }
+    }
+    let n: u64 = 0
+    let .Some(parsed) = rr.parse_u64(raw.trim()) else {
+        n = default
+        return if n < 1 { 1 } else { n }
+    }
+    n = parsed
+    if n < 1 { 1 } else { n }
+}
+
+fn refusal(api: rr.routes_config.Api, status: u16, headers: http.ClientHeaders) -> Option<(str, u64)> {
+    if api is .Relay {
+        return .None
+    }
+    if api is .Checked {
+        let stages = headers.get_all("x-hk-stage")
+        if status >= 400 && stages.len() == 1 && stages[0] == "refused" {
+            return .Some(("gateway_refused".clone(), retry_delay(headers, 5)))
+        }
+        return .None
+    }
+    if status == 429 {
+        return .Some(("rate_limited".clone(), retry_delay(headers, 60)))
+    }
+    if status == 401 || status == 403 {
+        return .Some(("auth_refused".clone(), retry_delay(headers, 300)))
+    }
+    .None
+}
+
+fn rejected_status(status: u16) -> bool {
+    status == 400 || status == 404 || status == 405 || status == 413 || status == 415 || status == 422
+}
+
+fn upstream_path(api: rr.routes_config.Api) -> str {
+    if api is .Anthropic {
+        "messages".clone()
+    } else {
+        "chat/completions".clone()
+    }
+}
+
+fn req_timeout(total_ms: u64) -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: 3000, headers_ms: total_ms, total_ms: total_ms, idle_ms: total_ms }
+}
+
+fn apply_auth(move req: http.ClientRequest, account: rr.routes_config.Account) -> Option<http.ClientRequest> {
+    if account.api is .Anthropic {
+        let r1 = try {
+            req.with_added_header("anthropic-version", "2023-06-01")?
+        } catch {
+            _ => return .None,
+        }
+        let key = if account.key is .Some(k) { k.clone() } else { "" }
+        let r2 = try {
+            r1.with_added_header("x-api-key", key)?
+        } catch {
+            _ => return .None,
+        }
+        return .Some(r2)
+    }
+    if account.key is .Some(k) {
+        let r = try {
+            req.with_bearer(k)?
+        } catch {
+            _ => return .None,
+        }
+        return .Some(r)
+    }
+    .Some(req)
+}
+
+fn build_request(
+    url: str,
+    body: str,
+    account: rr.routes_config.Account,
+    total_ms: u64,
+    max_bytes: u64,
+) -> Option<http.ClientRequest> {
+    let r0 = http.ClientRequest.post(url)
+        .with_text_body(body)
+        .with_timeout(req_timeout(total_ms))
+        .with_max_response_bytes(max_bytes)
+    let r1 = try {
+        r0.with_added_header("content-type", "application/json")?
+    } catch {
+        _ => return .None,
+    }
+    apply_auth(move r1, account)
+}
+
+pub enum SendOutcome {
+    Reply { status: u16, headers: http.ClientHeaders, body: Vec<u8> }
+    Connect
+    Other
+}
+
+fn send_buffered(url: str, body: str, account: rr.routes_config.Account, max_bytes: u64) -> SendOutcome needs { http.Client } {
+    let .Some(req) = build_request(url, body, account, 120_000, max_bytes) else {
+        return SendOutcome.Other
+    }
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        http.ClientError.Request { kind, .. } => {
+            match kind {
+                http.RequestError.Connect { .. } | http.RequestError.Dns { .. } => return SendOutcome.Connect,
+                _ => return SendOutcome.Other,
+            }
+        },
+        http.ClientError.Response { .. } => return SendOutcome.Other,
+    }
+    SendOutcome.Reply { status: resp.status, headers: resp.headers, body: resp.body }
+}
+
+fn insert_field(move v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys.get(i) == key {
+                    values.set(i, value.clone())
+                    return .Object { keys, values }
+                }
+            }
+            keys.push(key.clone())
+            values.push(value.clone())
+            .Object { keys, values }
+        },
+        other => other,
+    }
+}
+
+fn answer_usage(answer: std.json.Value) -> std.json.Value {
+    let .Some(o) = rr.wire.obj_of(answer) else {
+        return .Null
+    }
+    if rr.wire.get_field(o, "usage") is .Some(u) {
+        return u
+    }
+    .Null
+}
+
+// --- Chat handler -----------------------------------------------------------
+
+fn chat_handler(
+    state: std.sync.Shared<std.sync.Mutex<EngineState>>,
+    req: rr.httpx.Request,
+    raw: i32,
+) -> Option<rr.httpx.Response> needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Net,
+    http.Client,
+} fails { Failure } {
+    let received = std.sys.Clock.now()
+    if !json_mime(req) {
+        fail Failure.Invalid
+    }
+    if req.body_too_large {
+        fail Failure.TooLarge
+    }
+    let .Some(chat) = rr.routes_chat.parse_chat(req.body) else {
+        fail Failure.Invalid
+    }
+    let .Some(need) = rr.routes_chat.needs_of(chat, req.body.len()) else {
+        fail Failure.Invalid
+    }
+    let route_opt = std.sync.Shared.with_mutex(state, { st =>
+        let found: Option<rr.routes_config.Route> = .None
+        for r in st.manifest.routes {
+            if r.id == chat.model {
+                found = .Some(rr.routes_config.clone_route(r))
+                break
+            }
+        }
+        found
+    })
+    let .Some(route) = route_opt else {
+        fail Failure.Unknown
+    }
+    let max_attempts = if route.max_attempts is .Some(x) { x } else { 1 }
+    let tried: Vec<str> = []
+    for _ in 0..max_attempts {
+        let choice = std.sync.Shared.with_mutex(state, { mut st =>
+            choose(mut st, rr.routes_config.clone_route(route), need, tried.clone())
+        })
+        let (account, target, permit) = match choice {
+            ChoiceOutcome.Failed { failure } => fail failure,
+            ChoiceOutcome.Chosen { account, target, permit } => (account, target, permit),
+        }
+        tried.push(account.id.clone())
+        let api = account.api
+        if account.grant is .Some(_) && !rr.routes_state.grant_active(account) {
+            finish_state(state, permit, rr.routes_state.Outcome.Refused { reason: "lease_closed".clone(), delay: 0 })?
+            continue
+        }
+        let url = "${account.base_url}/${upstream_path(api)}"
+        let body = rr.routes_chat.request_body(chat, target, api).encode()
+        let start = std.sys.Clock.now()
+        if chat.stream {
+            let .Some(req0) = build_request(url, body, account, 120_000, rr.ANSWER_LIMIT) else {
+                abandon_state(state, permit)
+                fail Failure.Pending
+            }
+            let opened_res = try {
+                http.Client.open(req0)?
+            }
+            match opened_res {
+                .Err(err) => {
+                    match err {
+                        http.ClientError.Request { kind, .. } => {
+                            match kind {
+                                http.RequestError.Connect { .. } | http.RequestError.Dns { .. } => {
+                                    finish_state(state, permit, rr.routes_state.Outcome.Refused { reason: "connect_failed".clone(), delay: 10 })?
+                                    continue
+                                },
+                                _ => { abandon_state(state, permit); fail Failure.Pending },
+                            }
+                        },
+                        http.ClientError.Response { .. } => { abandon_state(state, permit); fail Failure.Pending },
+                    }
+                },
+                .Ok(opened) => {
+                    let (status, hdrs, body_handle) = http.OpenedResponse.into_parts(move opened)
+                    if refusal(api, status, hdrs.clone()) is .Some(_) {
+                        let pair: (str, u64) = match refusal(api, status, hdrs) {
+                            .Some(p) => p,
+                            .None => ("upstream_refused".clone(), 1),
+                        }
+                        let (reason, delay) = pair
+                        http.BodyHandle.close_quiet(move body_handle)
+                        finish_state(state, permit, rr.routes_state.Outcome.Refused { reason, delay })?
+                        continue
+                    }
+                    if (api is .Openai || api is .Local || api is .Anthropic) && rejected_status(status) {
+                        http.BodyHandle.close_quiet(move body_handle)
+                        finish_state(state, permit, rr.routes_state.Outcome.Refused { reason: "invalid_upstream_request".clone(), delay: 0 })?
+                        fail Failure.Rejected
+                    }
+                    if status != 200 {
+                        http.BodyHandle.close_quiet(move body_handle)
+                        abandon_state(state, permit)
+                        fail Failure.Pending
+                    }
+                    if api is .Checked {
+                        let stages = hdrs.get_all("x-hk-stage")
+                        if stages.len() != 1 || stages[0] != "settled" {
+                            http.BodyHandle.close_quiet(move body_handle)
+                            abandon_state(state, permit)
+                            fail Failure.Pending
+                        }
+                    }
+                    let ct_ok = if hdrs.get("content-type") is .Some(ct) {
+                        let semi = try {
+                            ct.find(";")?
+                        } catch {
+                            std.NotFound { .. } => ct.len(),
+                        }
+                        std.text.eq_ignore_ascii_case(ct[..semi].trim(), "text/event-stream")
+                    } else {
+                        false
+                    }
+                    if !ct_ok {
+                        http.BodyHandle.close_quiet(move body_handle)
+                        abandon_state(state, permit)
+                        fail Failure.Pending
+                    }
+                    let attempts = tried.len()
+                    run_stream(state, permit, move body_handle, chat, target, api, route, account, attempts, start, raw)
+                    return .None
+                },
+            }
+        } else {
+            match send_buffered(url, body, account, rr.ANSWER_LIMIT) {
+                .Connect => {
+                    finish_state(state, permit, rr.routes_state.Outcome.Refused { reason: "connect_failed".clone(), delay: 10 })?
+                    continue
+                },
+                .Other => { abandon_state(state, permit); fail Failure.Pending },
+                .Reply { status, headers, body } => {
+                    if refusal(api, status, headers.clone()) is .Some(_) {
+                        let pair: (str, u64) = match refusal(api, status, headers) {
+                            .Some(p) => p,
+                            .None => ("upstream_refused".clone(), 1),
+                        }
+                        let (reason, delay) = pair
+                        finish_state(state, permit, rr.routes_state.Outcome.Refused { reason, delay })?
+                        continue
+                    }
+                    if (api is .Openai || api is .Local || api is .Anthropic) && rejected_status(status) {
+                        finish_state(state, permit, rr.routes_state.Outcome.Refused { reason: "invalid_upstream_request".clone(), delay: 0 })?
+                        fail Failure.Rejected
+                    }
+                    if status != 200 {
+                        abandon_state(state, permit)
+                        fail Failure.Pending
+                    }
+                    if api is .Checked {
+                        let stages = headers.get_all("x-hk-stage")
+                        if stages.len() != 1 || stages[0] != "settled" {
+                            abandon_state(state, permit)
+                            fail Failure.Pending
+                        }
+                    }
+                    if !rr.routes_chat.model_matches(body, target.expected_model) {
+                        abandon_state(state, permit)
+                        fail Failure.ModelMismatch
+                    }
+                    let read_ms = since_ms(received)
+                    let .Some(answer) = rr.routes_chat.reply(chat, body, target, api) else {
+                        abandon_state(state, permit)
+                        fail Failure.Pending
+                    }
+                    let outcome = complete_outcome(start, answer_usage(answer.clone()))
+                    finish_state(state, permit, outcome)?
+                    let total = since_ms(received)
+                    let before = if start >= received { (start - received) / 1_000_000 } else { 0 }
+                    let upstream_ms = if read_ms >= before { read_ms - before } else { 0 }
+                    let after = if total >= read_ms { total - read_ms } else { 0 }
+                    let timing = std.json.object()
+                    timing.push("before_send", rr.wire.vu64(before))
+                    timing.push("upstream", rr.wire.vu64(upstream_ms))
+                    timing.push("after_read", rr.wire.vu64(after))
+                    timing.push("total", rr.wire.vu64(total))
+                    let rr_obj = std.json.object()
+                    rr_obj.push("route", rr.wire.vstr(route.id))
+                    rr_obj.push("account", rr.wire.vstr(account.id))
+                    rr_obj.push("attempts", rr.wire.vu64(tried.len()))
+                    rr_obj.push("timing_ms", rr.wire.vobj(move timing))
+                    rr_obj.push("requested_model", rr.wire.vstr(target.model))
+                    rr_obj.push("api", rr.wire.vstr(rr.routes_config.api_name(api)))
+                    if account.provider is .Some(p) {
+                        rr_obj.push("provider", rr.wire.vstr(p))
+                    } else {
+                        rr_obj.push("provider", rr.wire.vnull())
+                    }
+                    rr_obj.push("verified_zero", rr.wire.vb(api is .Checked))
+                    if target.expected_model is .Some(em) {
+                        rr_obj.push("expected_model", rr.wire.vstr(em))
+                    }
+                    let created = now_f()?
+                    let out = insert_field(answer, "id", rr.wire.vstr("chatcmpl-rr-${permit.id}"))
+                    let out = insert_field(move out, "created", rr.wire.vu64(created))
+                    let out = insert_field(move out, "rr", rr.wire.vobj(move rr_obj))
+                    let r = rr.httpx.json_response(200, out.encode())
+                    rr.httpx.add_header(mut r, "x-rr-stage", "completed")
+                    rr.httpx.add_header(mut r, "x-rr-account", account.id)
+                    rr.httpx.add_header(mut r, "x-rr-attempt", "${permit.id}")
+                    return .Some(r)
+                },
+            }
+        }
+    }
+    fail Failure.Refused
+}
+
+// --- Streaming --------------------------------------------------------------
+
+fn find_nl(d: [u8]) -> Option<u64> {
+    for i in 0..d.len() {
+        if d[i] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn starts_data(d: [u8]) -> bool {
+    d.len() >= 5 && d[0] == 'd' && d[1] == 'a' && d[2] == 't' && d[3] == 'a' && d[4] == ':'
+}
+
+fn stream_read_line(
+    mut handle: http.BodyHandle,
+    mut raw: std.bytes.Bytes,
+    mut left: u64,
+) -> Option<Vec<u8>> needs { http.Client } {
+    let line: Option<Vec<u8>> = .None
+    loop {
+        if find_nl(raw.view_of()) is .Some(pos) {
+            line = .Some(std.slice.to_vec(raw.view_range(0, pos)))
+            raw.consume(pos + 1)
+            break
+        }
+        let chunk = try {
+            http.Client.read_body(mut handle, 16_384)?
+        } catch {
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None,
+        }
+        if chunk.data.len() == 0 {
+            return .None
+        }
+        if chunk.data.len() > left {
+            return .None
+        }
+        left -= chunk.data.len()
+        let done = chunk.done
+        raw.push_bytes(chunk.data)
+        if done && find_nl(raw.view_of()) is .None {
+            return .None
+        }
+    }
+    let .Some(l) = line else {
+        return .None
+    }
+    if l.len() > 0 && l[l.len() - 1] == '\r' {
+        return .Some(std.slice.to_vec(l[..l.len() - 1]))
+    }
+    .Some(l)
+}
+
+fn run_stream(
+    state: std.sync.Shared<std.sync.Mutex<EngineState>>,
+    permit: rr.routes_state.Permit,
+    move handle: http.BodyHandle,
+    chat: rr.routes_chat.ChatInput,
+    target: rr.routes_config.Target,
+    api: rr.routes_config.Api,
+    route: rr.routes_config.Route,
+    account: rr.routes_config.Account,
+    attempts: u64,
+    start_ns: u64,
+    raw: i32,
+) needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Net,
+    http.Client,
+} {
+    let created = rr.routes_state.now() ?? 0
+    let allowed = rr.routes_chat.tool_names(chat)
+    let ps = rr.routes_stream.new_state(permit.id, created, api is .Relay, target.expected_model, allowed)
+    let headers: Vec<(str, str)> = [
+        ("content-type".clone(), "text/event-stream".clone()),
+        ("cache-control".clone(), "no-store".clone()),
+        ("x-rr-stage".clone(), "streaming".clone()),
+        ("x-rr-account".clone(), account.id.clone()),
+        ("x-rr-attempt".clone(), "${permit.id}".clone()),
+    ]
+    let stream = rr.httpx.begin_stream(raw, 200, headers, true)
+    let rawbuf = std.bytes.Bytes.new()
+    let left: u64 = rr.ANSWER_LIMIT
+    loop {
+        let .Some(line_vec) = stream_read_line(mut handle, mut rawbuf, mut left) else {
+            break
+        }
+        if line_vec.len() == 0 || line_vec[0] == ':' {
+            continue
+        }
+        if !starts_data(line_vec) {
+            break
+        }
+        let ds = try {
+            std.Option<str>.Some(std.text.from_utf8_slice(line_vec[5..])?)
+        } catch {
+            std.Malformed { .. } => std.Option<str>.None,
+        }
+        let .Some(data_str) = ds else {
+            break
+        }
+        match rr.routes_stream.handle_data(mut ps, data_str.trim()) {
+            rr.routes_stream.Step.Broken => break,
+            rr.routes_stream.Step.Emit { event } => {
+                if event is .Null {
+                    continue
+                }
+                let frame = "data: ${event.encode()}\n\n"
+                let fb = std.bytes.of_str(frame)
+                let sent = rr.httpx.stream_send(mut stream, fb)
+                if !sent {
+                    break
+                }
+            },
+            rr.routes_stream.Step.Done => {
+                let tokens = rr.routes_stream.finish_tokens(ps)
+                let outcome = rr.routes_state.Outcome.Done { ms: since_ms(start_ns), tokens }
+                let finished = try {
+                    finish_state(state, permit, outcome)?
+                    true
+                } catch {
+                    _ => false,
+                }
+                if finished {
+                    let done_b: [u8] = b"data: [DONE]\n\n"
+                    let _ = rr.httpx.stream_send(mut stream, done_b)
+                    rr.httpx.finish_stream(move stream)
+                } else {
+                    abandon_state(state, permit)
+                }
+                http.BodyHandle.close_quiet(move handle)
+                return
+            },
+        }
+    }
+    abandon_state(state, permit)
+    http.BodyHandle.close_quiet(move handle)
+}
+
+// --- Request dispatch and server --------------------------------------------
+
+fn respond(
+    state: std.sync.Shared<std.sync.Mutex<EngineState>>,
+    raw: i32,
+    req: rr.httpx.Request,
+) needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Net,
+    http.Client,
+} {
+    let kind: u8 = if req.method == "GET" && req.path == "/v1/models" {
+        1
+    } else if req.method == "GET" && req.path == "/v1/routes" {
+        2
+    } else if req.method == "POST" && req.path == "/v1/chat/completions" {
+        3
+    } else {
+        0
+    }
+    if kind == 0 {
+        let r = rr.httpx.text_response(404, "")
+        let _ = rr.httpx.write_response(raw, r)
+        return
+    }
+    let auth_ok = std.sync.Shared.with_mutex(state, { st => authorized(st, req) })
+    if !auth_ok {
+        let r = failure_response(Failure.Denied)
+        let r = rr.httpx.no_store_resp(r)
+        let _ = rr.httpx.write_response(raw, r)
+        return
+    }
+    if req.query is .Some(_) || rr.httpx.has_header(req, "origin") || rr.httpx.has_header(req, "x-hk-ticket") {
+        let r = failure_response(Failure.Invalid)
+        let r = rr.httpx.no_store_resp(r)
+        let _ = rr.httpx.write_response(raw, r)
+        return
+    }
+    if kind == 1 {
+        let outcome: Option<rr.httpx.Response> = try {
+            std.Option<rr.httpx.Response>.Some(models_handler(state)?)
+        } catch {
+            f => std.Option<rr.httpx.Response>.Some(failure_response(f)),
+        }
+        let .Some(resp) = outcome else {
+            return
+        }
+        let r = rr.httpx.no_store_resp(resp)
+        let _ = rr.httpx.write_response(raw, r)
+        return
+    }
+    if kind == 2 {
+        let outcome: Option<rr.httpx.Response> = try {
+            std.Option<rr.httpx.Response>.Some(status_handler(state)?)
+        } catch {
+            f => std.Option<rr.httpx.Response>.Some(failure_response(f)),
+        }
+        let .Some(resp) = outcome else {
+            return
+        }
+        let r = rr.httpx.no_store_resp(resp)
+        let _ = rr.httpx.write_response(raw, r)
+        return
+    }
+    let outcome: Option<rr.httpx.Response> = try {
+        chat_handler(state, req, raw)?
+    } catch {
+        f => std.Option<rr.httpx.Response>.Some(failure_response(f)),
+    }
+    if outcome is .Some(resp) {
+        let r = rr.httpx.no_store_resp(resp)
+        let _ = rr.httpx.write_response(raw, r)
+    }
+}
+
+fn handle_conn(raw: i32, state: std.sync.Shared<std.sync.Mutex<EngineState>>) needs {
+    std.sys.Net,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Random,
+    http.Client,
+} {
+    let .Some(req) = rr.httpx.read_request(raw, rr.BODY_LIMIT) else {
+        let r = rr.httpx.text_response(400, "bad request")
+        let _ = rr.httpx.write_response(raw, r)
+        let fd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    respond(state, raw, req)
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub struct WorkerArg {
+    pub listener: i32
+    pub state: std.sync.Shared<std.sync.Mutex<EngineState>>
+}
+
+fn worker_entry(move arg: WorkerArg) needs {
+    std.sys.Net,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Poll,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+    http.HostLookup,
+} {
+    let WorkerArg { listener, state } = arg
+    provide {
+        http.Client.Reactor(
+            http.ClientReactorConfig.default()
+                .with_allow_http(true)
+                .with_allow_private_ips(true),
+        )
+    } {
+        loop {
+            let lfd = std.os.from_raw(listener)
+            let accepted: Option<std.os.Fd> = try {
+                std.Option<std.os.Fd>.Some(std.sys.Net.accept(lfd)?)
+            } catch {
+                std.sys.IoError { .. } => std.Option<std.os.Fd>.None,
+            }
+            let _ = std.os.into_raw(move lfd)
+            let .Some(conn) = accepted else {
+                break
+            }
+            let craw = std.os.into_raw(move conn)
+            handle_conn(craw, state)
+        }
+    }
+    std.sync.Shared.release_mutex(state)
+}
+
+fn spawn_worker(listener: i32, move state: std.sync.Shared<std.sync.Mutex<EngineState>>) -> Option<std.sys.Thread<()>> needs {
+    std.sys.Threads,
+    std.sys.Net,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Random,
+    http.Client,
+    std.sys.Poll,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+    http.HostLookup,
+} {
+    let arg = WorkerArg { listener, state }
+    let res = std.sys.Thread.spawn(move arg, std.sys.Thread.Options {}, worker_entry)
+    match res {
+        .Ok(t) => .Some(move t),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = e
+            let _ = error
+            let WorkerArg { listener: _, state } = arg
+            std.sync.Shared.release_mutex(state)
+            .None
+        },
+    }
+}
+
+pub fn serve(
+    state: std.sync.Shared<std.sync.Mutex<EngineState>>,
+    port: u16,
+    allow_unpriced: bool,
+) needs {
+    std.sys.Net,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Threads,
+    std.sys.Stdio,
+    http.Client,
+    std.sys.Poll,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+    http.HostLookup,
+} fails { rr.Err } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    } catch {
+        std.sys.IoError { .. } => fail rr.Err { msg: "cannot bind router port" },
+    }
+    let lraw = std.os.into_raw(move listener)
+    std.sys.Stdio.eprintln("RattleRoute listening on http://127.0.0.1:$port/v1 (unpriced=$allow_unpriced)")
+    let tasks: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    for _ in 0..15 {
+        let h = state.share()
+        if spawn_worker(lraw, move h) is .Some(t) {
+            tasks.push_linear(move t)
+        }
+    }
+    if Vec.len_linear(tasks) == 0 {
+        let h = state.share()
+        if spawn_worker(lraw, move h) is .Some(t) {
+            tasks.push_linear(move t)
+        }
+    }
+    if Vec.len_linear(tasks) == 0 {
+        tasks.drain_with { move t => std.sys.Thread.join(move t) }
+        fail rr.Err { msg: "router listener failed" }
+    }
+    let n = Vec.len_linear(tasks)
+    for _ in 0..n {
+        let t = try {
+            tasks.pop_linear()?
+        } catch {
+            std.NotFound { .. } => break,
+        }
+        std.sys.Thread.join(move t)
+    }
+    tasks.drain_with { move t => std.sys.Thread.join(move t) }
+    fail rr.Err { msg: "router listener failed" }
+}

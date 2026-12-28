@@ -1,0 +1,676 @@
+//! Only the private operator manifest names upstream URLs, credentials and models.
+namespace rr.routes_config
+
+@derive(Copy, Eq)
+pub enum Api {
+    Local
+    Checked
+    Openai
+    Anthropic
+    Relay
+}
+
+pub fn api_name(a: Api) -> str {
+    match a {
+        .Local => "local",
+        .Checked => "checked",
+        .Openai => "openai",
+        .Anthropic => "anthropic",
+        .Relay => "relay",
+    }
+}
+
+pub fn parse_api(s: str) -> Option<Api> {
+    if s == "local" { .Some(.Local) }
+    else if s == "checked" { .Some(.Checked) }
+    else if s == "openai" { .Some(.Openai) }
+    else if s == "anthropic" { .Some(.Anthropic) }
+    else if s == "relay" { .Some(.Relay) }
+    else { .None }
+}
+
+pub fn api_metered(a: Api) -> bool {
+    a is .Openai || a is .Anthropic || a is .Relay
+}
+
+@derive(Copy, Eq)
+pub enum Access {
+    Local
+    Checked
+    Unpriced
+}
+
+pub fn access_name(a: Access) -> str {
+    match a {
+        .Local => "local",
+        .Checked => "checked",
+        .Unpriced => "unpriced",
+    }
+}
+
+pub fn parse_access(s: str) -> Option<Access> {
+    if s == "local" { .Some(.Local) }
+    else if s == "checked" { .Some(.Checked) }
+    else if s == "unpriced" { .Some(.Unpriced) }
+    else { .None }
+}
+
+@derive(Copy, Eq)
+pub enum Strategy {
+    Balanced
+    Latency
+}
+
+pub fn strategy_name(s: Strategy) -> str {
+    match s {
+        .Balanced => "balanced",
+        .Latency => "latency",
+    }
+}
+
+pub fn parse_strategy(s: str) -> Option<Strategy> {
+    if s == "balanced" { .Some(.Balanced) }
+    else if s == "latency" { .Some(.Latency) }
+    else { .None }
+}
+
+pub struct Provider {
+    pub id: str
+    pub api: Api
+    pub base_url: str
+    pub docs: str
+}
+
+pub struct Account {
+    pub id: str
+    pub provider: Option<str>
+    pub api: Api
+    pub base_url: str
+    pub key_env: Option<str>
+    pub lease: Option<str>
+    pub daily: u32
+    pub rpm: u32
+    pub key: Option<str>
+    pub grant: Option<rr.lease.Lease>
+}
+
+pub struct Target {
+    pub account: str
+    pub model: str
+    pub expected_model: Option<str>
+    pub max_tokens: u32
+    pub max_input_bytes: Option<u64>
+    pub priority: u16
+    pub tools: bool
+    pub stream: bool
+    pub completion_tokens: bool
+}
+
+pub struct Route {
+    pub id: str
+    pub access: Access
+    pub strategy: Strategy
+    pub max_attempts: Option<u64>
+    pub targets: Vec<Target>
+}
+
+pub struct Manifest {
+    pub port: u16
+    pub state: str
+    pub accounts: Vec<Account>
+    pub routes: Vec<Route>
+}
+
+fn provider_preset(id: str) -> Option<Provider> {
+    if id == "anthropic" {
+        return .Some(Provider { id: "anthropic".clone(), api: .Anthropic, base_url: "https://api.anthropic.com/v1".clone(), docs: "https://platform.claude.com/docs/en/api/messages/create".clone() })
+    }
+    let entries: [[str; 4]; 22] = [
+        ["cerebras", "https://api.cerebras.ai/v1", "https://inference-docs.cerebras.ai/capabilities/reasoning", "openai"],
+        ["cohere", "https://api.cohere.ai/compatibility/v1", "https://docs.cohere.com/docs/compatibility-api", "openai"],
+        ["deepinfra", "https://api.deepinfra.com/v1/openai", "https://docs.deepinfra.com/chat/overview", "openai"],
+        ["deepseek", "https://api.deepseek.com", "https://api-docs.deepseek.com/", "openai"],
+        ["fireworks", "https://api.fireworks.ai/inference/v1", "https://docs.fireworks.ai/tools-sdks/openai-compatibility", "openai"],
+        ["gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "https://ai.google.dev/gemini-api/docs/openai", "openai"],
+        ["groq", "https://api.groq.com/openai/v1", "https://console.groq.com/docs/openai", "openai"],
+        ["huggingface", "https://router.huggingface.co/v1", "https://huggingface.co/docs/inference-providers/index", "openai"],
+        ["minimax", "https://api.minimax.io/v1", "https://platform.minimax.io/docs/guides/text-generation", "openai"],
+        ["mistral", "https://api.mistral.ai/v1", "https://docs.mistral.ai/api/endpoint/chat", "openai"],
+        ["moonshot", "https://api.moonshot.ai/v1", "https://platform.moonshot.ai/docs/guide/start-using-kimi-api", "openai"],
+        ["nvidia", "https://integrate.api.nvidia.com/v1", "https://docs.api.nvidia.com/nim/reference/llm-apis", "openai"],
+        ["openai", "https://api.openai.com/v1", "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create", "openai"],
+        ["opencode", "https://opencode.ai/inference/openai/v1", "https://opencode.ai/docs/console/harnesses/", "openai"],
+        ["opencode-go", "https://opencode.ai/inference/go/openai/v1", "https://opencode.ai/docs/console/harnesses/", "openai"],
+        ["perplexity", "https://api.perplexity.ai/orchestrator/v1", "https://docs.perplexity.ai/docs/getting-started/overview", "openai"],
+        ["sambanova", "https://api.sambanova.ai/v1", "https://docs.sambanova.ai/docs/en/integrations/goose", "openai"],
+        ["siliconflow", "https://api.siliconflow.com/v1", "https://docs.siliconflow.com/en/api-reference/chat-completions/chat-completions", "openai"],
+        ["together", "https://api.together.ai/v1", "https://docs.together.ai/docs/administration/api-keys", "openai"],
+        ["venice", "https://api.venice.ai/api/v1", "https://docs.venice.ai/api-reference/endpoint/chat/completions", "openai"],
+        ["xai", "https://api.grok.com/v1", "https://docs.grok.com/developers/model-capabilities/text/comparison", "openai"],
+        ["zai", "https://api.z.ai/api/paas/v4", "https://docs.z.ai/guides/overview/quick-start", "openai"],
+    ]
+    for e in entries {
+        if e[0] == id {
+            return .Some(Provider { id: e[0].clone(), api: .Openai, base_url: e[1].clone(), docs: e[2].clone() })
+        }
+    }
+    .None
+}
+
+pub fn presets_json() -> std.json.Value {
+    let mut_entries: Vec<std.json.Value> = []
+    let .Some(first) = provider_preset("anthropic") else { return .Null }
+    add_provider(mut mut_entries, first)
+    let entries: [[str; 4]; 22] = [
+        ["cerebras", "https://api.cerebras.ai/v1", "https://inference-docs.cerebras.ai/capabilities/reasoning", "openai"],
+        ["cohere", "https://api.cohere.ai/compatibility/v1", "https://docs.cohere.com/docs/compatibility-api", "openai"],
+        ["deepinfra", "https://api.deepinfra.com/v1/openai", "https://docs.deepinfra.com/chat/overview", "openai"],
+        ["deepseek", "https://api.deepseek.com", "https://api-docs.deepseek.com/", "openai"],
+        ["fireworks", "https://api.fireworks.ai/inference/v1", "https://docs.fireworks.ai/tools-sdks/openai-compatibility", "openai"],
+        ["gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "https://ai.google.dev/gemini-api/docs/openai", "openai"],
+        ["groq", "https://api.groq.com/openai/v1", "https://console.groq.com/docs/openai", "openai"],
+        ["huggingface", "https://router.huggingface.co/v1", "https://huggingface.co/docs/inference-providers/index", "openai"],
+        ["minimax", "https://api.minimax.io/v1", "https://platform.minimax.io/docs/guides/text-generation", "openai"],
+        ["mistral", "https://api.mistral.ai/v1", "https://docs.mistral.ai/api/endpoint/chat", "openai"],
+        ["moonshot", "https://api.moonshot.ai/v1", "https://platform.moonshot.ai/docs/guide/start-using-kimi-api", "openai"],
+        ["nvidia", "https://integrate.api.nvidia.com/v1", "https://docs.api.nvidia.com/nim/reference/llm-apis", "openai"],
+        ["openai", "https://api.openai.com/v1", "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create", "openai"],
+        ["opencode", "https://opencode.ai/inference/openai/v1", "https://opencode.ai/docs/console/harnesses/", "openai"],
+        ["opencode-go", "https://opencode.ai/inference/go/openai/v1", "https://opencode.ai/docs/console/harnesses/", "openai"],
+        ["perplexity", "https://api.perplexity.ai/orchestrator/v1", "https://docs.perplexity.ai/docs/getting-started/overview", "openai"],
+        ["sambanova", "https://api.sambanova.ai/v1", "https://docs.sambanova.ai/docs/en/integrations/goose", "openai"],
+        ["siliconflow", "https://api.siliconflow.com/v1", "https://docs.siliconflow.com/en/api-reference/chat-completions/chat-completions", "openai"],
+        ["together", "https://api.together.ai/v1", "https://docs.together.ai/docs/administration/api-keys", "openai"],
+        ["venice", "https://api.venice.ai/api/v1", "https://docs.venice.ai/api-reference/endpoint/chat/completions", "openai"],
+        ["xai", "https://api.grok.com/v1", "https://docs.grok.com/developers/model-capabilities/text/comparison", "openai"],
+        ["zai", "https://api.z.ai/api/paas/v4", "https://docs.z.ai/guides/overview/quick-start", "openai"],
+    ]
+    for e in entries {
+        let p = Provider { id: e[0].clone(), api: .Openai, base_url: e[1].clone(), docs: e[2].clone() }
+        add_provider(mut mut_entries, p)
+    }
+    rr.wire.array_of(mut_entries)
+}
+
+fn add_provider(mut out: Vec<std.json.Value>, p: Provider) {
+    let o = std.json.object()
+    o.push("id", rr.wire.vstr(p.id))
+    o.push("api", rr.wire.vstr(api_name(p.api)))
+    o.push("base_url", rr.wire.vstr(p.base_url))
+    o.push("docs", rr.wire.vstr(p.docs))
+    out.push(rr.wire.vobj(move o))
+}
+
+// --- Parsing ---------------------------------------------------------------
+
+fn as_u32_value(v: std.json.Value) -> Option<u32> {
+    if v.as_u64() is .Some(n) && n <= std.u32.MAX {
+        .Some(n.to_u32())
+    } else {
+        .None
+    }
+}
+
+fn parse_account(v: std.json.Value) -> Option<Account> {
+    let o = rr.wire.obj_of(v)?
+    if !rr.wire.strict_shape(
+        o,
+        ["id", "provider", "api", "base_url", "key_env", "lease", "daily", "rpm"],
+        ["id", "daily", "rpm"],
+    ) {
+        return .None
+    }
+    let id = rr.wire.get_field(o.clone(), "id")?.as_str()?
+    let provider: Option<str> = if rr.wire.has_field(o.clone(), "provider") {
+        let pv = rr.wire.get_field(o.clone(), "provider")?
+        if pv.is_null() { .None } else { .Some(pv.as_str()?) }
+    } else { .None }
+    let api_opt: Option<Api> = if rr.wire.has_field(o.clone(), "api") {
+        let av = rr.wire.get_field(o.clone(), "api")?
+        if av.is_null() { .None } else { .Some(parse_api(av.as_str()?)?) }
+    } else { .None }
+    let base_opt: Option<str> = if rr.wire.has_field(o.clone(), "base_url") {
+        let bv = rr.wire.get_field(o.clone(), "base_url")?
+        if bv.is_null() { .None } else { .Some(bv.as_str()?) }
+    } else { .None }
+    let key_env: Option<str> = if rr.wire.has_field(o.clone(), "key_env") {
+        let kv = rr.wire.get_field(o.clone(), "key_env")?
+        if kv.is_null() { .None } else { .Some(kv.as_str()?) }
+    } else { .None }
+    let lease: Option<str> = if rr.wire.has_field(o.clone(), "lease") {
+        let lv = rr.wire.get_field(o.clone(), "lease")?
+        if lv.is_null() { .None } else { .Some(lv.as_str()?) }
+    } else { .None }
+    let daily = as_u32_value(rr.wire.get_field(o.clone(), "daily")?)?
+    let rpm = as_u32_value(rr.wire.get_field(o, "rpm")?)?
+    let api: Api = .Local
+    let base_url: str = ""
+    if provider is .Some(pid) && api_opt is .None && base_opt is .None {
+        let .Some(preset) = provider_preset(pid) else {
+            return .None
+        }
+        api = preset.api
+        base_url = preset.base_url
+    } else if provider is .None && api_opt is .Some(a) && base_opt is .Some(u) {
+        api = a
+        base_url = u
+    } else {
+        return .None
+    }
+    .Some(Account {
+        id,
+        provider,
+        api,
+        base_url,
+        key_env,
+        lease,
+        daily,
+        rpm,
+        key: .None,
+        grant: .None,
+    })
+}
+
+fn parse_target(v: std.json.Value) -> Option<Target> {
+    let o = rr.wire.obj_of(v)?
+    if !rr.wire.strict_shape(
+        o,
+        ["account", "model", "expected_model", "max_tokens", "max_input_bytes", "priority", "tools", "stream", "completion_tokens"],
+        ["account", "model", "max_tokens"],
+    ) {
+        return .None
+    }
+    let account = rr.wire.get_field(o.clone(), "account")?.as_str()?
+    let model = rr.wire.get_field(o.clone(), "model")?.as_str()?
+    let expected_model: Option<str> = if rr.wire.has_field(o.clone(), "expected_model") {
+        .Some(rr.wire.get_field(o.clone(), "expected_model")?.as_str()?)
+    } else { .None }
+    let max_tokens = as_u32_value(rr.wire.get_field(o.clone(), "max_tokens")?)?
+    let max_input_bytes: Option<u64> = if rr.wire.has_field(o.clone(), "max_input_bytes") {
+        let mv = rr.wire.get_field(o.clone(), "max_input_bytes")?
+        if mv.is_null() { .None } else { .Some(mv.as_u64()?) }
+    } else { .None }
+    let priority: u16 = if rr.wire.has_field(o.clone(), "priority") {
+        let pv = rr.wire.get_field(o.clone(), "priority")?
+        let n = pv.as_u64()?
+        if n > std.u16.MAX { return .None }
+        n.to_u16()
+    } else { 0 }
+    let tools = if rr.wire.has_field(o.clone(), "tools") { rr.wire.get_field(o.clone(), "tools")?.as_bool()? } else { false }
+    let stream = if rr.wire.has_field(o.clone(), "stream") { rr.wire.get_field(o.clone(), "stream")?.as_bool()? } else { false }
+    let completion_tokens = if rr.wire.has_field(o.clone(), "completion_tokens") { rr.wire.get_field(o, "completion_tokens")?.as_bool()? } else { false }
+    .Some(Target { account, model, expected_model, max_tokens, max_input_bytes, priority, tools, stream, completion_tokens })
+}
+
+fn parse_route(v: std.json.Value) -> Option<Route> {
+    let o = rr.wire.obj_of(v)?
+    if !rr.wire.strict_shape(
+        o,
+        ["id", "access", "strategy", "max_attempts", "targets"],
+        ["id", "access", "targets"],
+    ) {
+        return .None
+    }
+    let id = rr.wire.get_field(o.clone(), "id")?.as_str()?
+    let access = parse_access(rr.wire.get_field(o.clone(), "access")?.as_str()?)?
+    let strategy: Strategy = if rr.wire.has_field(o.clone(), "strategy") {
+        parse_strategy(rr.wire.get_field(o.clone(), "strategy")?.as_str()?)?
+    } else { .Balanced }
+    let max_attempts: Option<u64> = if rr.wire.has_field(o.clone(), "max_attempts") {
+        let mv = rr.wire.get_field(o.clone(), "max_attempts")?
+        if mv.is_null() { .None } else { .Some(mv.as_u64()?) }
+    } else { .None }
+    let targets_val = rr.wire.get_field(o, "targets")?
+    let target_vals = rr.wire.arr_of(targets_val)?
+    let targets: Vec<Target> = []
+    for tv in target_vals {
+        targets.push(parse_target(tv)?)
+    }
+    .Some(Route { id, access, strategy, max_attempts, targets })
+}
+
+pub fn parse_manifest(bytes: [u8]) -> Option<Manifest> {
+    let root = rr.wire.parse_value(bytes)?
+    let o = rr.wire.obj_of(root)?
+    if !rr.wire.strict_shape(o, ["port", "state", "accounts", "routes"], ["port", "state", "accounts", "routes"]) {
+        return .None
+    }
+    let port64 = rr.wire.get_field(o.clone(), "port")?.as_u64()?
+    if port64 > std.u16.MAX {
+        return .None
+    }
+    let state = rr.wire.get_field(o.clone(), "state")?.as_str()?
+    let acc_vals = rr.wire.arr_of(rr.wire.get_field(o.clone(), "accounts")?)?
+    let route_vals = rr.wire.arr_of(rr.wire.get_field(o, "routes")?)?
+    let accounts: Vec<Account> = []
+    for av in acc_vals {
+        accounts.push(parse_account(av)?)
+    }
+    let routes: Vec<Route> = []
+    for rv in route_vals {
+        routes.push(parse_route(rv)?)
+    }
+    .Some(Manifest { port: port64.to_u16(), state, accounts, routes })
+}
+
+// --- Validation ------------------------------------------------------------
+
+fn valid_url(api: Api, base_url: str, port: u16) -> bool {
+    let rest: str = ""
+    let https = false
+    if base_url.starts_with("https://") {
+        https = true
+        rest = base_url[8..].clone()
+    } else if base_url.starts_with("http://") {
+        rest = base_url[7..].clone()
+    } else {
+        return false
+    }
+    if rest.len() == 0 || rest.ends_with("/") {
+        return false
+    }
+    for i in 0..base_url.len() {
+        let b = base_url.byte(i)
+        if b == '?' || b == '#' || b == '@' || b == '\\' || b <= 32 {
+            return false
+        }
+    }
+    // Split authority and path.
+    let slash = try { rest.find("/")? } catch { std.NotFound { .. } => rest.len() }
+    let authority = rest[..slash].clone()
+    let path = if slash < rest.len() { rest[slash..].clone() } else { "/".clone() }
+    if authority.len() == 0 || authority.contains("@") {
+        return false
+    }
+    // Path bytes allowed: alnum or /-._
+    if path.len() > 0 {
+        for i in 0..path.len() {
+            let b = path.byte(i)
+            if !(rr.ascii_alnum(b) || b == '/' || b == '-' || b == '.' || b == '_') {
+                return false
+            }
+        }
+    }
+    if path.contains("..") || path.contains("/./") || path.ends_with("/.") {
+        return false
+    }
+    // Host and optional port.
+    let colon = try { authority.find(":")? } catch { std.NotFound { .. } => authority.len() }
+    let host = authority[..colon].clone()
+    let port_num: Option<u64> = .None
+    if colon < authority.len() {
+        let ps = authority[colon + 1..].clone()
+        if ps.len() == 0 {
+            return false
+        }
+        let .Some(n) = rr.parse_u64(ps) else {
+            return false
+        }
+        if n == 0 || n > 65535 {
+            return false
+        }
+        port_num = .Some(n)
+    }
+    if host.len() == 0 {
+        return false
+    }
+    // Host chars.
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if !(rr.ascii_alnum(b) || b == '-' || b == '.') {
+            return false
+        }
+    }
+    let known_port: u64 = if port_num is .Some(np) { np } else if https { 443 } else { 80 }
+    match api {
+        .Local | .Relay | .Checked => {
+            if https || host != "127.0.0.1" || known_port == port.to_u64() {
+                return false
+            }
+            if api is .Checked && path != "/v1" {
+                return false
+            }
+            true
+        },
+        .Openai | .Anthropic => https,
+    }
+}
+
+pub fn validate(m: Manifest) fails { rr.Err } {
+    if m.port == 0
+        || !std.path.is_abs(m.state)
+        || m.accounts.len() < 1 || m.accounts.len() > 128
+        || m.routes.len() < 1 || m.routes.len() > 2048
+    {
+        fail rr.Err { msg: "check port, absolute state path, account, route and target counts" }
+    }
+    let total_targets: u64 = 0
+    for r in m.routes {
+        total_targets += r.targets.len()
+    }
+    if total_targets > 4096 {
+        fail rr.Err { msg: "check port, absolute state path, account, route and target counts" }
+    }
+    let ids: Vec<str> = []
+    let vars: Vec<str> = []
+    for a in m.accounts {
+        if !rr.valid_id(a.id)
+            || rr.wire.in_list(ids, a.id)
+            || !valid_url(a.api, a.base_url, m.port)
+            || a.daily < 1 || a.daily > 1_000_000
+            || a.rpm < 1 || a.rpm > 600
+        {
+            fail rr.Err { msg: "invalid account ID, endpoint, limits or lease" }
+        }
+        if a.lease is .Some(p) {
+            if !std.path.is_abs(p) || p == m.state {
+                fail rr.Err { msg: "invalid account ID, endpoint, limits or lease" }
+            }
+        }
+        ids.push(a.id.clone())
+        let key_ok = false
+        if a.key_env is .None && a.api is .Local {
+            key_ok = true
+        } else if a.key_env is .Some(k) {
+            if k.starts_with("RR_KEY_") && k.len() >= 8 && k.len() <= 96 && !rr.wire.in_list(vars, k) {
+                let chars_ok = true
+                for i in 0..k.len() {
+                    let b = k.byte(i)
+                    if !(rr.ascii_upper(b) || rr.ascii_digit(b) || b == '_') {
+                        chars_ok = false
+                        break
+                    }
+                }
+                if chars_ok {
+                    key_ok = true
+                    vars.push(k.clone())
+                }
+            }
+        }
+        if !key_ok {
+            fail rr.Err { msg: "use a distinct RR_KEY_* reference for each credential" }
+        }
+    }
+    let rids: Vec<str> = []
+    for r in m.routes {
+        let default_attempts: u64 = 1
+        let attempts = if r.max_attempts is .Some(n) { n } else { default_attempts }
+        let max_allowed = if r.targets.len() < 4 { r.targets.len() } else { 4 }
+        if !rr.valid_id(r.id)
+            || rr.wire.in_list(rids, r.id)
+            || r.targets.len() < 1 || r.targets.len() > 128
+            || attempts < 1 || attempts > max_allowed
+        {
+            fail rr.Err { msg: "invalid route ID, target count or attempt limit" }
+        }
+        rids.push(r.id.clone())
+        let seen: Vec<(str, str)> = []
+        for t in r.targets {
+            let found = find_account(m, t.account)
+            let .Some(a) = found else {
+                fail rr.Err { msg: "unknown target account" }
+            }
+            let dup = false
+            for s in seen {
+                if s.0 == t.account && s.1 == t.model {
+                    dup = true
+                }
+            }
+            let exp_bad = if t.expected_model is .Some(em) {
+                a.api is .Checked || !rr.valid_route_model(em)
+            } else { false }
+            let input_bad = if t.max_input_bytes is .Some(n) { n < 1 || n > rr.BODY_LIMIT } else { false }
+            let checked_bad = a.api is .Checked && (!rr.valid_checked_model(t.model) || t.max_tokens > 4096)
+            let flags_bad = (a.api is .Checked || a.api is .Anthropic)
+                && (t.stream || t.tools || t.completion_tokens)
+            if dup
+                || !rr.valid_route_model(t.model)
+                || exp_bad
+                || t.max_tokens < 1 || t.max_tokens > 65536
+                || input_bad
+                || checked_bad
+                || flags_bad
+            {
+                fail rr.Err { msg: "invalid target model, capabilities or bounds" }
+            }
+            if (r.access is .Local && a.api != .Local)
+                || (r.access != .Unpriced && api_metered(a.api))
+            {
+                fail rr.Err { msg: "route access does not allow this target" }
+            }
+            seen.push((t.account.clone(), t.model.clone()))
+        }
+    }
+}
+
+fn find_account(m: Manifest, id: str) -> Option<Account> {
+    for a in m.accounts {
+        if a.id == id {
+            return .Some(clone_account(a))
+        }
+    }
+    .None
+}
+
+
+pub fn clone_route(r: Route) -> Route {
+    let targets: Vec<Target> = []
+    for t in r.targets {
+        targets.push(clone_target(t))
+    }
+    Route {
+        id: r.id.clone(),
+        access: r.access,
+        strategy: r.strategy,
+        max_attempts: if r.max_attempts is .Some(x) { .Some(x) } else { .None },
+        targets,
+    }
+}
+
+pub fn clone_target(t: Target) -> Target {
+    Target {
+        account: t.account.clone(),
+        model: t.model.clone(),
+        expected_model: if t.expected_model is .Some(x) { .Some(x.clone()) } else { .None },
+        max_tokens: t.max_tokens,
+        max_input_bytes: if t.max_input_bytes is .Some(x) { .Some(x) } else { .None },
+        priority: t.priority,
+        tools: t.tools,
+        stream: t.stream,
+        completion_tokens: t.completion_tokens,
+    }
+}
+
+pub fn clone_lease(l: rr.lease.Lease) -> rr.lease.Lease {
+    rr.lease.Lease {
+        path: l.path.clone(),
+        original: l.original.clone(),
+        expires_at: l.expires_at,
+        deadline_ns: l.deadline_ns,
+    }
+}
+
+// Account has no derive Clone; validation only reads fields, so implement a light copy.
+pub fn clone_account(a: Account) -> Account {
+    Account {
+        id: a.id.clone(),
+        provider: if a.provider is .Some(p) { .Some(p.clone()) } else { .None },
+        api: a.api,
+        base_url: a.base_url.clone(),
+        key_env: if a.key_env is .Some(k) { .Some(k.clone()) } else { .None },
+        lease: if a.lease is .Some(l) { .Some(l.clone()) } else { .None },
+        daily: a.daily,
+        rpm: a.rpm,
+        key: if a.key is .Some(k) { .Some(k.clone()) } else { .None },
+        grant: if a.grant is .Some(g) { .Some(clone_lease(g)) } else { .None },
+    }
+}
+
+pub fn read(path: str) -> Manifest needs { std.sys.Fs, std.os.Libc } fails { rr.Err } {
+    let .Some(bytes) = rr.fsx.read_private(path, 2 * 1024 * 1024) else {
+        fail rr.Err { msg: "expected an absolute 0600 route manifest in a 0700 directory" }
+    }
+    let .Some(m) = parse_manifest(bytes) else {
+        fail rr.Err { msg: "invalid route manifest JSON or field" }
+    }
+    validate(m)?
+    m
+}
+
+pub fn account_of(m: Manifest, id: str) -> Option<Account> {
+    for a in m.accounts {
+        if a.id == id {
+            return .Some(clone_account(a))
+        }
+    }
+    .None
+}
+
+pub fn load_keys(mut m: Manifest, client: Option<str>) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { rr.Err } {
+    let keys: Vec<str> = []
+    for i in 0..m.accounts.len() {
+        let acc = clone_account(m.accounts[i])
+        let grant: Option<rr.lease.Lease> = .None
+        if acc.lease is .Some(p) {
+            grant = try {
+                .Some(rr.lease.open(p)?)
+            } catch {
+                _ => .None,
+            }
+        }
+        let key: Option<str> = .None
+        if acc.key_env is .Some(var) {
+            key = std.sys.Env.var(var)
+        }
+        if key is .Some(k) {
+            let valid = k.len() >= 8 && k.len() <= 2048
+            if valid {
+                for j in 0..k.len() {
+                    if !rr.ascii_graphic(k.byte(j)) {
+                        fail rr.Err { msg: "invalid or shared account credential" }
+                    }
+                }
+            }
+            if !valid
+                || (client is .Some(c) && c == k)
+                || rr.wire.in_list(keys, k)
+            {
+                fail rr.Err { msg: "invalid or shared account credential" }
+            }
+            keys.push(k.clone())
+        }
+        let next = Account {
+            id: acc.id,
+            provider: acc.provider,
+            api: acc.api,
+            base_url: acc.base_url,
+            key_env: acc.key_env,
+            lease: acc.lease,
+            daily: acc.daily,
+            rpm: acc.rpm,
+            key,
+            grant,
+        }
+        m.accounts.set(i, next) ?? ()
+    }
+}

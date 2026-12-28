@@ -1,0 +1,428 @@
+//! Behavioral coverage for the journal, strict wire checks and route state.
+
+const CHECKED_OK: str = """
+{"model":"openrouter/vendor/m:free","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5,"cost":0,"is_byok":false}}
+"""
+
+const CHECKED_PAID: str = """
+{"model":"openrouter/vendor/m:free","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5,"cost":0.01,"is_byok":false}}
+"""
+
+const CHAT_PLAIN: str = """
+{"model":"chat","messages":[{"role":"user","content":"question"}],"max_tokens":42}
+"""
+
+const ANTHROPIC_REQUEST: str = """
+{"model":"chat","messages":[{"role":"system","content":"be brief"},{"role":"user","content":"question"}],"max_completion_tokens":42}
+"""
+
+const ANTHROPIC_REPLY: str = """
+{"type":"message","role":"assistant","model":"actual","content":[{"type":"thinking","thinking":"private"},{"type":"text","text":"ok"}],"usage":{"input_tokens":10,"output_tokens":2,"cache_read_input_tokens":3,"cache_creation_input_tokens":1},"stop_reason":"end_turn"}
+"""
+
+fn manifest_for(api: str, base: str, access: str, model: str, key_env: str) -> str {
+    // Interpolation is not nested in this language; concatenate explicitly.
+    let a = "{\"port\":20139,\"state\":\"/tmp/rr-state\",\"accounts\":[{\"id\":\"a\",\"api\":\""
+    let b = "\",\"base_url\":\""
+    let key_part = if key_env.len() > 0 { "\",\"key_env\":\"$key_env" } else { "" }
+    let d = "\",\"daily\":3,\"rpm\":2}],\"routes\":[{\"id\":\"chat\",\"access\":\""
+    let e = "\",\"targets\":[{\"account\":\"a\",\"model\":\""
+    let f = "\",\"max_tokens\":16}]}]}"
+    let json = "${a}${api}${b}${base}${key_part}${d}${access}${e}${model}${f}"
+    json
+}
+
+fn manifest_valid(api: str, base: str, access: str, model: str, key_env: str) -> bool {
+    let text = manifest_for(api, base, access, model, key_env)
+    let .Some(m) = rr.routes_config.parse_manifest(std.bytes.of_str(text)) else {
+        return false
+    }
+    let ok = try {
+        rr.routes_config.validate(m)?
+        true
+    } catch {
+        _ => false
+    }
+    ok
+}
+
+fn ledger_scenario(dir: str) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { rr.Err } {
+    let path = "$dir/ledger"
+    rr.ledger.init(path, "vendor/sample:free", 2)?
+    let second = try {
+        rr.ledger.init(path, "vendor/sample:free", 2)?
+        false
+    } catch {
+        _ => true,
+    }
+    assert second
+    let l = rr.ledger.open(path, "vendor/sample:free", 2)?
+    assert rr.ledger.remaining(l) == 2
+    assert rr.ledger.state(l) == "ready"
+    let l1 = l
+    let locked = try {
+        let lx = rr.ledger.open(path, "vendor/sample:free", 2)?
+        rr.ledger.close(move lx)
+        false
+    } catch {
+        _ => true
+    }
+    assert locked
+    let began = try {
+        rr.ledger.begin(mut l1, 1, true, true)?
+        true
+    } catch {
+        _ => false
+    }
+    assert began
+    assert rr.ledger.remaining(l1) == 1
+    assert rr.ledger.state(l1) == "review"
+    rr.ledger.close(move l1)
+    let l2 = rr.ledger.open(path, "vendor/sample:free", 2)?
+    assert rr.ledger.remaining(l2) == 1
+    assert rr.ledger.state(l2) == "review"
+    let settled_ok = try {
+        rr.ledger.settle(mut l2, .Null)?
+        true
+    } catch {
+        _ => false
+    }
+    assert settled_ok
+    assert rr.ledger.remaining(l2) == 1
+    assert !rr.ledger.halted(l2)
+    let l3 = l2
+    rr.ledger.close(move l3)
+    // A double debit is an invalid journal on reopen.
+    let image = "HK1 2 vendor/sample:free\nDD.."
+    let killed = try {
+        let fd = std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(path),
+            std.sys.OpenHow.Truncate,
+            0o600,
+        )?
+        let raw = std.os.into_raw(move fd)
+        let ok = rr.fsx.raw_write_all(raw, std.bytes.of_str(image))
+        let _ = rr.fsx.raw_sync(raw)
+        rr.fsx.close_raw(raw)
+        ok
+    } catch {
+        _ => false
+    }
+    assert killed
+    let rejected = try {
+        let lx = rr.ledger.open(path, "vendor/sample:free", 2)?
+        rr.ledger.close(move lx)
+        false
+    } catch {
+        _ => true
+    }
+    assert rejected
+    true
+}
+
+test "ledger journal transitions and tamper rejection" {
+    provide { std.sys.Host, std.os.Libc } {
+        let made: Option<std.test.TempDir> = try {
+            std.Option<std.test.TempDir>.Some(std.test.TempDir.with_prefix("rr-ledger")?)
+        } catch {
+            std.sys.IoError { .. } => std.Option<std.test.TempDir>.None,
+        }
+        let .Some(t) = made else {
+            assert false
+            return
+        }
+        let ok = try {
+            ledger_scenario(std.test.TempDir.path(t))?
+            true
+        } catch {
+            rr.Err { .. } => false,
+        }
+        std.test.TempDir.close_quiet(move t)
+        assert ok
+    }
+}
+
+test "route manifests reject unsafe endpoints and credentials" {
+    assert manifest_valid("local", "http://127.0.0.1:9876/v1", "local", "m", "")
+    assert manifest_valid("openai", "https://provider.invalid/v1", "unpriced", "m", "RR_KEY_A")
+    assert manifest_valid("checked", "http://127.0.0.1:9876/v1", "checked", "vendor/m:free", "RR_KEY_A")
+    assert !manifest_valid("local", "https://127.0.0.1:9876/v1", "local", "m", "")
+    assert !manifest_valid("local", "http://localhost:9876/v1", "local", "m", "")
+    assert !manifest_valid("local", "http://127.1:9876/v1", "local", "m", "")
+    assert !manifest_valid("local", "http://127.0.0.1:20139/v1", "local", "m", "")
+    assert !manifest_valid("openai", "http://provider.invalid/v1", "unpriced", "m", "RR_KEY_A")
+    assert !manifest_valid("openai", "https://user:pw@provider.invalid/v1", "unpriced", "m", "RR_KEY_A")
+    assert !manifest_valid("openai", "https://provider.invalid/v1?foo=1", "unpriced", "m", "RR_KEY_A")
+    assert !manifest_valid("openai", "https://provider.invalid/v1/../other", "unpriced", "m", "RR_KEY_A")
+    assert !manifest_valid("openai", "https://provider.invalid\\@other.invalid", "unpriced", "m", "RR_KEY_A")
+    assert !manifest_valid("checked", "http://127.0.0.1:9876/v2", "checked", "vendor/m:free", "RR_KEY_A")
+    assert !manifest_valid("checked", "http://127.0.0.1:9876/v1", "checked", "vendor/paid", "RR_KEY_A")
+    assert !manifest_valid("openai", "https://provider.invalid/v1", "local", "m", "RR_KEY_A")
+    assert !manifest_valid("checked", "http://127.0.0.1:9876/v1", "unpriced", "vendor/m:free", "")
+    assert !manifest_valid("local", "http://127.0.0.1:9876/v1", "local", "m", "RR_CLIENT_KEY")
+}
+
+fn state_scenario(dir: str) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Process } fails { rr.Err } {
+    let path = "$dir/counts"
+    rr.routes_state.init(path)?
+    let again = try {
+        rr.routes_state.init(path)?
+        false
+    } catch {
+        _ => true
+    }
+    assert again
+    let mut_s = rr.routes_state.open(path)?
+    assert true
+    let text = manifest_for("local", "http://127.0.0.1:9876/v1", "local", "m", "")
+    let .Some(m) = rr.routes_config.parse_manifest(std.bytes.of_str(text)) else {
+        return false
+    }
+    let .Some(account) = rr.routes_config.account_of(m, "a") else {
+        return false
+    }
+    let at = rr.routes_state.now()?
+    let permit = rr.routes_state.reserve(mut mut_s, rr.routes_config.clone_account(account), at, .None)?
+    assert permit.id == 1 && permit.account == "a"
+    assert mut_s.live_ids.len() == 1
+    let busy = try {
+        let p2 = rr.routes_state.reserve(mut mut_s, rr.routes_config.clone_account(account), at, .None)?
+        false
+    } catch {
+        _ => true
+    }
+    assert busy
+    let bad_finish = try {
+        rr.routes_state.finish(mut mut_s, "a", 2, rr.routes_state.Outcome.Reviewed)?
+        false
+    } catch {
+        _ => true
+    }
+    assert bad_finish
+    rr.routes_state.finish(mut mut_s, "a", permit.id, rr.routes_state.Outcome.Reviewed)?
+    rr.routes_state.close_store(move mut_s)
+    let reopened = rr.routes_state.open(path)?
+    let u = rr.routes_state.usage_copy(reopened, "a")
+    assert u.pending is .None
+    assert rr.routes_state.remaining(u, 3, 2, at) == (2, 1)
+    rr.routes_state.close_store(move reopened)
+    // A pending attempt survives reopen as review, never refunded.
+    let mut_s2 = rr.routes_state.open(path)?
+    let p2 = rr.routes_state.reserve(mut mut_s2, rr.routes_config.clone_account(account), at, .None)?
+    assert p2.id == 2
+    rr.routes_state.close_store(move mut_s2)
+    let mut_s3 = rr.routes_state.open(path)?
+    let u2 = rr.routes_state.usage_copy(mut_s3, "a")
+    assert u2.pending == .Some(2)
+    assert rr.routes_state.blocked(u2, rr.routes_config.clone_account(account), at, false) == .Some("review")
+    let unsettled = try {
+        rr.routes_state.finish(mut mut_s3, "a", 2, rr.routes_state.Outcome.Reviewed)?
+        true
+    } catch {
+        _ => false
+    }
+    assert unsettled
+    // Replacing the state file must stop further authorization.
+    let removed = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    assert removed
+    rr.routes_state.init(path)?
+    let tampered = try {
+        let px = rr.routes_state.reserve(mut mut_s3, rr.routes_config.clone_account(account), at + 2, .None)?
+        false
+    } catch {
+        _ => true
+    }
+    assert tampered
+    rr.routes_state.close_store(move mut_s3)
+    true
+}
+
+test "route state journals pending attempts and refuses replacement" {
+    provide { std.sys.Host, std.os.Libc } {
+        let made: Option<std.test.TempDir> = try {
+            std.Option<std.test.TempDir>.Some(std.test.TempDir.with_prefix("rr-state")?)
+        } catch {
+            std.sys.IoError { .. } => std.Option<std.test.TempDir>.None,
+        }
+        let .Some(t) = made else {
+            assert false
+            return
+        }
+        let ok = try {
+            state_scenario(std.test.TempDir.path(t))?
+            true
+        } catch {
+            rr.Err { .. } => false,
+        }
+        std.test.TempDir.close_quiet(move t)
+        assert ok
+    }
+}
+
+test "checked replies require a complete zero-cost receipt" {
+    let good = rr.wire.verified_reply(std.bytes.of_str(CHECKED_OK), "vendor/m:free", 16)
+    let bad = rr.wire.verified_reply(std.bytes.of_str(CHECKED_PAID), "vendor/m:free", 16)
+    assert good is .Some(_)
+    assert bad is .None
+    // Raw zero spellings must not accept non-zero or malformed costs.
+    assert policy.explicit_zero(b"0.000")
+    assert !policy.explicit_zero(b"0.01")
+    assert !policy.explicit_zero(b"-0")
+    assert !policy.explicit_zero(b"00")
+}
+
+test "chat requests translate and enforce tool history" {
+    let .Some(plain) = rr.routes_chat.parse_chat(std.bytes.of_str(CHAT_PLAIN)) else {
+        assert false
+        return
+    }
+    assert rr.routes_chat.needs_of(plain, 0) is .Some(_)
+    let .Some(req) = rr.routes_chat.parse_chat(std.bytes.of_str(ANTHROPIC_REQUEST)) else {
+        assert false
+        return
+    }
+    let .Some(need) = rr.routes_chat.needs_of(req, 151) else {
+        assert false
+        return
+    }
+    assert need.tokens == 42
+    let text = manifest_for("local", "http://127.0.0.1:9876/v1", "local", "m", "")
+    let .Some(m) = rr.routes_config.parse_manifest(std.bytes.of_str(text)) else {
+        assert false
+        return
+    }
+    let target = m.routes[0].targets[0]
+    let body = rr.routes_chat.request_body(req, target, rr.routes_config.Api.Anthropic)
+    assert rr.wire.obj_of(body) is .Some(_)
+    // model_matches compares the top-level exact model after duplicate-key rejection.
+    assert rr.routes_chat.model_matches(std.bytes.of_str("{\"model\":\"claude-test\"}"), .Some("claude-test"))
+    assert rr.routes_chat.model_matches(std.bytes.of_str(" {\"model\":\"claude-test\"}"), .Some("claude-test"))
+    assert !rr.routes_chat.model_matches(std.bytes.of_str("{}"), .Some("claude-test"))
+    assert !rr.routes_chat.model_matches(std.bytes.of_str("{\"model\":null}"), .Some("claude-test"))
+    assert !rr.routes_chat.model_matches(std.bytes.of_str("{\"model\":\"Claude-test\"}"), .Some("claude-test"))
+    assert !rr.routes_chat.model_matches(std.bytes.of_str("{\"model\":\"other\",\"model\":\"claude-test\"}"), .Some("claude-test"))
+    assert !rr.routes_chat.model_matches(std.bytes.of_str("{\"model\":\"claude-test\",\"mo\\u0064el\":\"claude-test\"}"), .Some("claude-test"))
+    assert !rr.routes_chat.model_matches(std.bytes.of_str("{\"other\":{\"model\":\"claude-test\"}}"), .Some("claude-test"))
+    // Tool history must match outstanding calls.
+    let history = "{\"model\":\"chat\",\"messages\":[{\"role\":\"user\",\"content\":\"question\"},{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"id0\",\"type\":\"function\",\"function\":{\"name\":\"find\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"id0\",\"content\":\"found\"}]}"
+    let .Some(tools) = rr.routes_chat.parse_chat(std.bytes.of_str(history)) else {
+        assert false
+        return
+    }
+    let .Some(tn) = rr.routes_chat.needs_of(tools, 200) else {
+        assert false
+        return
+    }
+    assert tn.tools
+    let mismatched = "{\"model\":\"chat\",\"messages\":[{\"role\":\"user\",\"content\":\"question\"},{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"id0\",\"type\":\"function\",\"function\":{\"name\":\"find\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"other\",\"content\":\"wrong\"}]}"
+    let .Some(mm) = rr.routes_chat.parse_chat(std.bytes.of_str(mismatched)) else {
+        assert false
+        return
+    }
+    assert rr.routes_chat.needs_of(mm, 200) is .None
+    let unreplied = "{\"model\":\"chat\",\"messages\":[{\"role\":\"user\",\"content\":\"question\"},{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"id0\",\"type\":\"function\",\"function\":{\"name\":\"find\",\"arguments\":\"{}\"}}]},{\"role\":\"user\",\"content\":\"question\"}]}"
+    let .Some(ur) = rr.routes_chat.parse_chat(std.bytes.of_str(unreplied)) else {
+        assert false
+        return
+    }
+    assert rr.routes_chat.needs_of(ur, 200) is .None
+}
+
+const PRICES_OK: str = """
+{"prompt":"0.00","completion":"0","request":"0.0"}
+"""
+
+const COSTS_NULL_AGGREGATE: str = """
+{"upstream_inference_prompt_cost":"0.0","upstream_inference_completions_cost":"0","upstream_inference_cost":null}
+"""
+
+const TOOL_STREAM_1: str = """
+{"model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-one","type":"function","function":{"name":"look","arguments":"{"}}]},"finish_reason":null}]}
+"""
+
+const TOOL_STREAM_2: str = """
+{"model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"up","arguments":"}"}}]},"finish_reason":null}]}
+"""
+
+const TOOL_STREAM_3: str = """
+{"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+"""
+
+const TOOL_STREAM_BAD: str = """
+{"model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"out"}}]},"finish_reason":null}]}
+"""
+
+fn value_text(v: std.json.Value) -> str {
+    let out = ""
+    try {
+        out = std.bytes.to_str(v.encode())?
+    } catch {
+        std.Malformed { .. } => out = "",
+    }
+    out
+}
+
+test "pricing objects require observed zero components" {
+    let prices = rr.wire.charges_from_bytes(std.bytes.of_str(PRICES_OK), false)
+    let .Some(p) = prices else {
+        assert false
+        return
+    }
+    assert p.len() == 3
+    let costs = rr.wire.charges_from_bytes(std.bytes.of_str(COSTS_NULL_AGGREGATE), true)
+    let .Some(c) = costs else {
+        assert false
+        return
+    }
+    assert c.len() == 2
+    assert rr.wire.charges_from_bytes(std.bytes.of_str(COSTS_NULL_AGGREGATE), false) is .None
+    assert rr.wire.charges_from_bytes(std.bytes.of_str("{\"prompt\":\"0\",\"completion\":\"0\"}"), true) is .Some(_)
+    assert rr.wire.charges_from_bytes(std.bytes.of_str("{\"upstream_inference_prompt_cost\":\"0\",\"upstream_inference_cost\":null}"), true) is .None
+    assert rr.wire.charges_from_bytes(std.bytes.of_str("{\"prompt\":\"0.01\",\"completion\":\"0\",\"request\":\"0\"}"), false) is .None
+}
+
+test "stream tool calls accumulate, validate and finish" {
+    let st = rr.routes_stream.new_state(7, 100, false, .None, ["lookup"])
+    let .Some(e1) = match rr.routes_stream.handle_data(mut st, TOOL_STREAM_1.trim()) {
+        rr.routes_stream.Step.Emit { event } => .Some(value_text(event)),
+        _ => .None,
+    } else {
+        assert false
+        return
+    }
+    assert e1.contains("call-one") && e1.contains("\"name\":\"look\"")
+    let .Some(e2) = match rr.routes_stream.handle_data(mut st, TOOL_STREAM_2.trim()) {
+        rr.routes_stream.Step.Emit { event } => .Some(value_text(event)),
+        _ => .None,
+    } else {
+        assert false
+        return
+    }
+    assert e2.contains("\"name\":\"up\"") && e2.contains("\"arguments\":\"}\"")
+    let .Some(e3) = match rr.routes_stream.handle_data(mut st, TOOL_STREAM_3.trim()) {
+        rr.routes_stream.Step.Emit { event } => .Some(value_text(event)),
+        _ => .None,
+    } else {
+        assert false
+        return
+    }
+    assert e3.contains("\"finish_reason\":\"tool_calls\"")
+    assert rr.routes_stream.handle_data(mut st, "[DONE]") is .Done
+    // An undeclared tool name breaks the stream before completion.
+    let bad = rr.routes_stream.new_state(7, 100, false, .None, ["lookup"])
+    let _ = rr.routes_stream.handle_data(mut bad, TOOL_STREAM_1.trim())
+    assert rr.routes_stream.handle_data(mut bad, TOOL_STREAM_BAD.trim()) is .Broken
+}
+
+test "relay keepalive accepts only the empty heartbeat shape" {
+    let good = "{\"id\":\"chatcmpl-keepalive\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"keepalive\",\"choices\":[]}"
+    assert rr.routes_stream.relay_keepalive(good)
+    assert !rr.routes_stream.relay_keepalive("{\"id\":\"chatcmpl-keepalive\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"keepalive\",\"choices\":[{}]}")
+    assert !rr.routes_stream.relay_keepalive("{\"id\":\"chatcmpl-keepalive\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"wrong\",\"choices\":[]}")
+    assert !rr.routes_stream.relay_keepalive("{\"id\":\"chatcmpl-keepalive\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"keepalive\",\"choices\":[],\"error\":{}}")
+}

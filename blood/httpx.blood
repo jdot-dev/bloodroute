@@ -1,0 +1,497 @@
+//! Minimal blocking HTTP/1.1 server plumbing for the loopback listener.
+//! Every response closes its connection; streaming responses use chunked framing.
+namespace rr.httpx
+
+pub struct Request {
+    pub method: str
+    pub target: str
+    pub path: str
+    pub query: Option<str>
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+    pub body_too_large: bool
+    pub minor: u8
+}
+
+pub struct Response {
+    pub status: u16
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+pub fn header_all(req: Request, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in req.headers {
+        if h.0 == name {
+            out.push(h.1.clone())
+        }
+    }
+    out
+}
+
+pub fn header_first(req: Request, name: str) -> Option<str> {
+    for h in req.headers {
+        if h.0 == name {
+            return .Some(h.1.clone())
+        }
+    }
+    .None
+}
+
+pub fn has_header(req: Request, name: str) -> bool {
+    for h in req.headers {
+        if h.0 == name {
+            return true
+        }
+    }
+    false
+}
+
+pub fn json_response(status: u16, body: str) -> Response {
+    Response {
+        status,
+        headers: [("content-type".clone(), "application/json".clone())],
+        body: std.bytes.of_str(body),
+    }
+}
+
+pub fn text_response(status: u16, body: str) -> Response {
+    Response {
+        status,
+        headers: [("content-type".clone(), "text/plain; charset=utf-8".clone())],
+        body: std.bytes.of_str(body),
+    }
+}
+
+pub fn add_header(mut r: Response, name: str, value: str) {
+    r.headers.push((name.clone(), value.clone()))
+}
+
+pub fn no_store(mut r: Response) {
+    add_header(mut r, "cache-control", "no-store")
+}
+
+pub fn no_store_resp(move r: Response) -> Response {
+    let out = r
+    out.headers.push(("cache-control".clone(), "no-store".clone()))
+    out
+}
+
+pub fn reason(status: u16) -> str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "Status",
+    }
+}
+
+// --- Socket helpers ---------------------------------------------------------
+
+priv fn sock_recv(raw: i32, mut into: std.bytes.Bytes, max: u64) -> Option<u64> needs { std.sys.Net } {
+    let f = std.os.from_raw(raw)
+    let got = try {
+        std.sys.Net.recv_upto(f, mut into, max)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = std.os.into_raw(move f)
+            return .None
+        },
+    }
+    let _ = std.os.into_raw(move f)
+    .Some(got)
+}
+
+pub fn send_all(raw: i32, bytes: [u8]) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(raw)
+    let ok = try {
+        std.sys.Net.send(f, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+priv fn find_bytes(d: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.len() == 0 || d.len() < needle.len() {
+        return .None
+    }
+    let n = d.len() - needle.len()
+    let i = from
+    while i <= n {
+        let same = true
+        for j in 0..needle.len() {
+            if d[i + j] != needle[j] {
+                same = false
+                break
+            }
+        }
+        if same {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn line_of(head: [u8], from: u64) -> Option<(str, u64)> {
+    let .Some(rel) = find_bytes(head, b"\r\n", from) else {
+        return .None
+    }
+    let line = std.text.from_utf8_lossy(head[from..rel])
+    .Some((line, rel + 2))
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_char(std.text.Char((b + 32).to_u32()))
+        } else {
+            out.push_char(std.text.Char(b.to_u32()))
+        }
+    }
+    out
+}
+
+priv fn trim_ows(s: str) -> str {
+    let a: u64 = 0
+    let b: u64 = s.len()
+    while a < b && (s.byte(a) == ' ' || s.byte(a) == '\t') {
+        a += 1
+    }
+    while b > a && (s.byte(b - 1) == ' ' || s.byte(b - 1) == '\t') {
+        b -= 1
+    }
+    s[a..b].clone()
+}
+
+fn parse_head(head: [u8]) -> Option<(str, str, u8, Vec<(str, str)>)> {
+    let .Some((first, next)) = line_of(head, 0) else {
+        return .None
+    }
+    let fb: [u8] = first
+    let sp1 = find_bytes(fb, b" ", 0)?
+    let sp2 = find_bytes(fb, b" ", sp1 + 1)?
+    let method = first[..sp1].clone()
+    let target = first[sp1 + 1..sp2].clone()
+    let version = first[sp2 + 1..].clone()
+    if !version.starts_with("HTTP/1.") || version.len() != 8 {
+        return .None
+    }
+    let minor: u8 = if version == "HTTP/1.1" { 1 } else if version == "HTTP/1.0" { 0 } else { return .None }
+    if method.len() == 0 || target.len() == 0 {
+        return .None
+    }
+    let headers: Vec<(str, str)> = []
+    let at = next
+    while at < head.len() {
+        let .Some((line, after)) = line_of(head, at) else {
+            return .None
+        }
+        at = after
+        if line.len() == 0 {
+            break
+        }
+        let colon = try {
+            line.find(":")?
+        } catch {
+            std.NotFound { .. } => return .None,
+        }
+        let name = lower_ascii(trim_ows(line[..colon].clone()))
+        let value = trim_ows(line[colon + 1..].clone())
+        if name.len() == 0 {
+            return .None
+        }
+        headers.push((name, value))
+    }
+    .Some((method, target, minor, headers))
+}
+
+priv fn hex_digit(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u64())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a' + 10).to_u64())
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A' + 10).to_u64())
+    } else {
+        .None
+    }
+}
+
+priv fn parse_chunk_size(line: str) -> Option<u64> {
+    let raw = line.trim()
+    let semi = try { raw.find(";")? } catch { std.NotFound { .. } => raw.len() }
+    let digits = if semi < raw.len() { raw[..semi].clone() } else { raw.clone() }
+    if digits.len() == 0 || digits.len() > 16 {
+        return .None
+    }
+    let n: u64 = 0
+    for i in 0..digits.len() {
+        let .Some(d) = hex_digit(digits.byte(i)) else {
+            return .None
+        }
+        if n > (std.u64.MAX - d) / 16 {
+            return .None
+        }
+        n = n * 16 + d
+    }
+    .Some(n)
+}
+
+priv fn read_line(raw: i32, mut rx: std.bytes.Bytes, limit: u64) -> Option<str> needs { std.sys.Net } {
+    loop {
+        if find_bytes(rx.view_of(), b"\r\n", 0) is .Some(pos) {
+            let line_b: [u8] = rx.view_range(0, pos)
+            let line = std.text.from_utf8_lossy(line_b)
+            rx.consume(pos + 2)
+            return .Some(line)
+        }
+        if rx.len() > limit {
+            return .None
+        }
+        let .Some(got) = sock_recv(raw, mut rx, 65536) else {
+            return .None
+        }
+        if got == 0 {
+            return .None
+        }
+    }
+}
+
+priv fn take_n(raw: i32, mut rx: std.bytes.Bytes, n: u64) -> Option<Vec<u8>> needs { std.sys.Net } {
+    while rx.len() < n {
+        let .Some(got) = sock_recv(raw, mut rx, 65536) else {
+            return .None
+        }
+        if got == 0 {
+            return .None
+        }
+    }
+    let out = std.slice.to_vec(rx.view_range(0, n))
+    rx.consume(n)
+    .Some(out)
+}
+
+pub fn read_request(raw: i32, body_limit: u64) -> Option<Request> needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.new()
+    let head_end: u64 = 0
+    loop {
+        if rx.len() > 16384 {
+            return .None
+        }
+        let .Some(got) = sock_recv(raw, mut rx, 65536) else {
+            return .None
+        }
+        if got == 0 {
+            return .None
+        }
+        if find_bytes(rx.view_of(), b"\r\n\r\n", 0) is .Some(pos) {
+            head_end = pos
+            break
+        }
+    }
+    let head = std.slice.to_vec(rx.view_range(0, head_end + 2))
+    rx.consume(head_end + 4)
+    let .Some((method, target, minor, headers)) = parse_head(head) else {
+        return .None
+    }
+    let q = try {
+        target.find("?")?
+    } catch {
+        std.NotFound { .. } => target.len(),
+    }
+    let path = target[..q].clone()
+    let query: Option<str> = if q < target.len() { .Some(target[q + 1..].clone()) } else { .None }
+
+    let body = std.bytes.Bytes.new()
+    let too_large = false
+    let chunked = false
+    let content_len: Option<u64> = .None
+    for h in headers {
+        if h.0 == "transfer-encoding" && lower_ascii(h.1).contains("chunked") {
+            chunked = true
+        }
+        if h.0 == "content-length" {
+            let .Some(n) = parse_u64_opt(h.1.trim().clone()) else {
+                return .None
+            }
+            if content_len is .Some(other) && other != n {
+                return .None
+            }
+            content_len = .Some(n)
+        }
+    }
+    if chunked {
+        loop {
+            let .Some(line) = read_line(raw, mut rx, 8192) else {
+                return .None
+            }
+            let .Some(size) = parse_chunk_size(line) else {
+                return .None
+            }
+            if size == 0 {
+                loop {
+                    let .Some(trailer) = read_line(raw, mut rx, 8192) else {
+                        return .None
+                    }
+                    if trailer.len() == 0 {
+                        break
+                    }
+                }
+                break
+            }
+            if body.len() > body_limit || size > body_limit - body.len() {
+                too_large = true
+                break
+            }
+            let .Some(data) = take_n(raw, mut rx, size) else {
+                return .None
+            }
+            body.push_bytes(data)
+            let .Some(crlf) = take_n(raw, mut rx, 2) else {
+                return .None
+            }
+            if crlf.len() != 2 || crlf[0] != '\r' || crlf[1] != '\n' {
+                return .None
+            }
+        }
+    } else if content_len is .Some(len) {
+        if len > body_limit {
+            too_large = true
+        } else {
+            let .Some(data) = take_n(raw, mut rx, len) else {
+                return .None
+            }
+            body.push_bytes(data)
+        }
+    }
+    .Some(Request {
+        method,
+        target,
+        path,
+        query,
+        headers,
+        body: body.into_vec(),
+        body_too_large: too_large,
+        minor,
+    })
+}
+
+fn parse_u64_opt(text: str) -> Option<u64> {
+    rr.parse_u64(text)
+}
+
+// --- Response writing -------------------------------------------------------
+
+pub fn write_response(raw: i32, r: Response) -> bool needs { std.sys.Net } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(r.status.to_u64())
+    out.push_str(" ")
+    out.push_str(reason(r.status))
+    out.push_str("\r\n")
+    let has_len = false
+    for h in r.headers {
+        if h.0 == "content-length" {
+            has_len = true
+        }
+        out.push_str(h.0)
+        out.push_str(": ")
+        out.push_str(h.1)
+        out.push_str("\r\n")
+    }
+    if !has_len {
+        out.push_str("content-length: ")
+        out.push_u64(r.body.len())
+        out.push_str("\r\n")
+    }
+    out.push_str("connection: close\r\n\r\n")
+    out.push_bytes(r.body)
+    send_all(raw, out.view_of())
+}
+
+pub struct Stream {
+    pub raw: i32
+    pub chunked: bool
+}
+
+pub fn begin_stream(raw: i32, status: u16, headers: Vec<(str, str)>, chunked: bool) -> Stream needs { std.sys.Net } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_str(" ")
+    out.push_str(reason(status))
+    out.push_str("\r\n")
+    for h in headers {
+        out.push_str(h.0)
+        out.push_str(": ")
+        out.push_str(h.1)
+        out.push_str("\r\n")
+    }
+    if chunked {
+        out.push_str("transfer-encoding: chunked\r\n")
+    }
+    out.push_str("connection: close\r\n\r\n")
+    let _ = send_all(raw, out.view_of())
+    Stream { raw, chunked }
+}
+
+fn hex_of(n: u64) -> str {
+    if n == 0 {
+        return "0".clone()
+    }
+    let digits = "0123456789abcdef"
+    let tmp = ""
+    let v = n
+    while v > 0 {
+        let d = v % 16
+        tmp.push(digits[d..d + 1])
+        v = v / 16
+    }
+    let out = ""
+    let i = tmp.len()
+    while i > 0 {
+        i -= 1
+        out.push(tmp[i..i + 1])
+    }
+    out
+}
+
+pub fn stream_send(mut s: Stream, data: [u8]) -> bool needs { std.sys.Net } {
+    if data.len() == 0 {
+        return true
+    }
+    if !s.chunked {
+        return send_all(s.raw, data)
+    }
+    let frame = std.bytes.Bytes.new()
+    frame.push_str(hex_of(data.len()))
+    frame.push_str("\r\n")
+    frame.push_bytes(data)
+    frame.push_str("\r\n")
+    send_all(s.raw, frame.view_of())
+}
+
+pub fn finish_stream(move s: Stream) needs { std.sys.Net } {
+    if s.chunked {
+        let _ = send_all(s.raw, b"0\r\n\r\n")
+    }
+}

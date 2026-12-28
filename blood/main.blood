@@ -1,0 +1,221 @@
+//! Loopback inference router and strict, single-model OpenRouter gateway.
+namespace rr.main
+
+const HELP: str = """
+RattleRoute  |  Local inference routing and checked OpenRouter requests
+
+Usage: rr <command>
+
+  routes --help      Configure, inspect and serve multi-provider routes
+  demo               Simulate a missing receipt offline, with a temporary ledger
+  ask [options]      Send stdin with optional --system-file PATH and --json output
+  mcp [--route ID]   Offer rr_ask over stdio using the same client settings as ask
+  init               Create a private ledger once
+  status [--json]    Inspect the ledger while the server is stopped
+  serve              Listen on 127.0.0.1 (RR_PORT defaults to 20138)
+  serve-pool FILE    Serve independently budgeted lanes from a private manifest
+  pool-status FILE   Inspect a stopped pool as JSON
+  -h, --help         Show this help
+  -V, --version      Show the version
+
+Single lane: set RR_MODEL to provider/model:free, RR_LEDGER to an absolute
+path in a private 0700 directory and RR_MAX_REQUESTS to 1..=256 (default 16).
+Serving also needs distinct RR_CLIENT_KEY and RR_OPENROUTER_KEY values.
+Clients use RR_MODEL, RR_CLIENT_KEY and optionally RR_PORT. See rr ask --help.
+Optional: RR_LEASE, or both RR_RATTLE and RR_RATTLE_SHA256.
+A restart never clears a pending debit or replenishes a ledger.
+"""
+
+enum Action {
+    Serve
+    Init
+    Status { json: bool }
+}
+
+fn run_cli() needs {
+    std.os.Libc,
+    std.sys.Net,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Threads,
+    http.Client,
+    std.sys.Poll,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+    http.HostLookup,
+} fails { rr.Err } {
+    let argv = std.os.args()
+    let args: Vec<str> = []
+    for i in 0..argv.len() {
+        args.push(argv[i].clone())
+    }
+    let first: Option<str> = if args.len() > 0 { .Some(args[0].clone()) } else { .None }
+    let mut_action: Action = .Serve
+    if first is .None {
+        rr.write_stdout("$HELP\n")?
+        return
+    }
+    let cmd = first ?? ""
+    if args.len() == 1 && (cmd == "--version" || cmd == "-V") {
+        rr.write_stdout("rr ${rr.VERSION}\n")?
+        return
+    }
+    if cmd == "routes" {
+        let rest: Vec<str> = []
+        for i in 1..args.len() {
+            rest.push(args[i].clone())
+        }
+        rr.routes_cli.run(rest)?
+        return
+    }
+    if args.len() == 1 && cmd == "demo" {
+        rr.demo.run()?
+        return
+    }
+    if cmd == "ask" {
+        let rest: Vec<str> = []
+        for i in 1..args.len() {
+            rest.push(args[i].clone())
+        }
+        rr.ask.run(rest)?
+        return
+    }
+    if args.len() == 1 && cmd == "mcp" {
+        rr.mcp.run(.None)?
+        return
+    }
+    if args.len() >= 2 && cmd == "mcp" && args[1] == "--route" {
+        if args.len() != 3 {
+            fail rr.Err { msg: rr.mcp.HELP }
+        }
+        rr.mcp.run(.Some(args[2].clone()))?
+        return
+    }
+    if args.len() == 2 && cmd == "mcp" && (args[1] == "--help" || args[1] == "-h") {
+        rr.write_stdout("${rr.mcp.HELP}\n")?
+        return
+    }
+    if args.len() == 1 && cmd == "serve" {
+        mut_action = .Serve
+    } else if args.len() == 1 && cmd == "init" {
+        mut_action = .Init
+    } else if args.len() == 1 && cmd == "status" {
+        mut_action = .Status { json: false }
+    } else if args.len() == 2 && cmd == "status" && args[1] == "--json" {
+        mut_action = .Status { json: true }
+    } else if args.len() == 2 && (cmd == "serve-pool" || cmd == "pool-status") {
+        rr.pool.run(args[1], cmd == "pool-status")?
+        return
+    } else if args.len() == 1 && (cmd == "--help" || cmd == "-h") {
+        rr.write_stdout("$HELP\n")?
+        return
+    } else {
+        fail rr.Err { msg: HELP }
+    }
+    let .Some(model) = std.sys.Env.var("RR_MODEL") else {
+        fail rr.Err { msg: "RR_MODEL" }
+    }
+    let requests = rr.config.number_u32("RR_MAX_REQUESTS", 16)?
+    let .Some(path) = std.sys.Env.var("RR_LEDGER") else {
+        fail rr.Err { msg: "RR_LEDGER" }
+    }
+    let checker = rr.checker.configured()?
+    match mut_action {
+        .Init => {
+            rr.ledger.init(path, model, requests)?
+            rr.write_stdout("Created ledger for $model with $requests requests\n")?
+            return
+        },
+        .Status { json } => {
+            let ledger = rr.ledger.open(path, model, requests)?
+            let checked = ""
+            if checker is .Some(c) {
+                rr.gateway.audit_ledger(ledger, c)?
+                checked = " rattle=verified".clone()
+            }
+            if json {
+                let summary = rr.ledger.status_json(ledger, model, requests)
+                let summary = set_field(summary, "rattle_verified", rr.wire.vb(checker is .Some(_)))
+                let summary = rr.wire.sort_keys(move summary)
+                rr.write_stdout("${summary.encode()}\n")?
+            } else {
+                rr.write_stdout("model=$model limit=$requests remaining=${rr.ledger.remaining(ledger)} state=${rr.ledger.state(ledger)}$checked\n")?
+            }
+            rr.ledger.close(move ledger)
+            return
+        },
+        .Serve => (),
+    }
+    let cfg = rr.config.load(model, requests)?
+    let port = cfg.port
+    let lane = rr.gateway.new_lane(cfg, path)?
+    if checker is .Some(c) {
+        rr.gateway.audit_ledger(lane.ledger, c)?
+    }
+    if checker is .Some(c) {
+        lane.checker = .Some(rr.checker.clone_checker(c))
+    }
+    if std.sys.Env.var("RR_LEASE") is .Some(lease_path) {
+        lane.lease = .Some(rr.lease.open(lease_path)?)
+    }
+    let state = std.sync.Shared.new_mutex<rr.gateway.Lane>(lane)
+    let failed: Option<rr.Err> = try {
+        rr.gateway.serve(state, port)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    std.sync.Shared.release_mutex(state)
+    if failed is .Some(e) {
+        fail e
+    }
+}
+
+fn set_field(move v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys.get(i) == key {
+                    values.set(i, value.clone())
+                    return .Object { keys, values }
+                }
+            }
+            keys.push(key.clone())
+            values.push(value.clone())
+            .Object { keys, values }
+        },
+        other => other,
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.sys.Threads.Live,
+        http.DnsLookup,
+        http.Client.Reactor(
+            http.ClientReactorConfig.default()
+                .with_allow_http(true)
+                .with_allow_private_ips(true),
+        ),
+    } {
+        let failed: Option<rr.Err> = try {
+            run_cli()?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if failed is .Some(e) {
+            std.sys.Stdio.eprintln("RattleRoute: ${e.msg}")
+            1
+        } else {
+            0
+        }
+    }
+}

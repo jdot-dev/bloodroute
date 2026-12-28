@@ -1,0 +1,274 @@
+//! Shared errors, constants and small helpers for the Blood gateway.
+namespace rr
+
+@derive(std.Show)
+pub struct Err {
+    pub msg: str,
+}
+
+@derive(std.Show)
+pub enum Failure {
+    Denied
+    Invalid
+    TooLarge
+    Busy
+    Rate { ms: u64 }
+    Stale
+    Lease
+    Checker
+    Exhausted
+    Catalog
+    Price
+    Unverified
+    Journal
+    Halted
+}
+
+pub fn validate_model(model: str) -> () fails { Err } {
+    if model.len() > 160 || !model.ends_with(":free") {
+        fail Err { msg: "RR_MODEL must be one provider/model:free ID" }
+    }
+    let stem = model[..model.len() - 5]
+    let slash = try {
+        stem.find("/")?
+    } catch {
+        std.NotFound { .. } => fail Err { msg: "RR_MODEL must be one provider/model:free ID" },
+    }
+    let vendor = stem[..slash]
+    let name = stem[slash + 1..]
+    if !slug(vendor) || !slug(name) || std.text.eq_ignore_ascii_case(vendor, "openrouter") {
+        fail Err { msg: "RR_MODEL must be one provider/model:free ID" }
+    }
+}
+
+pub fn valid_id(name: str) -> bool {
+    if name.len() < 1 || name.len() > 64 || !ascii_alnum(name.byte(0)) {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(ascii_alnum(b) || b == '-' || b == '_' || b == '.') {
+            return false
+        }
+    }
+    true
+}
+
+pub fn valid_route_model(model: str) -> bool {
+    if model.len() < 1 || model.len() > 192 || !ascii_alnum(model.byte(0)) {
+        return false
+    }
+    for i in 0..model.len() {
+        let b = model.byte(i)
+        if !(ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '/' || b == ':' || b == '@' || b == '+') {
+            return false
+        }
+    }
+    true
+}
+
+
+pub fn valid_checked_model(model: str) -> bool {
+    if model.len() > 160 || !model.ends_with(":free") {
+        return false
+    }
+    let stem = model[..model.len() - 5]
+    let slash = try {
+        stem.find("/")?
+    } catch {
+        std.NotFound { .. } => return false,
+    }
+    let vendor = stem[..slash]
+    let name = stem[slash + 1..]
+    slug(vendor) && slug(name) && !std.text.eq_ignore_ascii_case(vendor, "openrouter")
+}
+
+pub fn slug(s: str) -> bool {
+    if s.len() == 0 || !ascii_alnum(s.byte(0)) {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(ascii_alnum(b) || b == '.' || b == '_' || b == '-') {
+            return false
+        }
+    }
+    true
+}
+
+pub fn validate_budget(model: str, requests: u32) -> () fails { Err } {
+    validate_model(model)?
+    if requests < 1 || requests > 256 {
+        fail Err { msg: "invalid request budget" }
+    }
+}
+
+pub fn validate_key(key: str) -> () fails { Err } {
+    if key.len() < 32 || key.len() > 512 {
+        fail Err { msg: "keys must be 32 to 512 ASCII bearer-token characters" }
+    }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        let ok = ascii_alnum(b) || b == '-' || b == '.' || b == '_' || b == '~' || b == '+' || b == '/' || b == '='
+        if !ok {
+            fail Err { msg: "keys must be 32 to 512 ASCII bearer-token characters" }
+        }
+    }
+}
+
+pub const OPENROUTER: str = "https://openrouter.ai/api/v1"
+pub const DEFAULT_PORT: u16 = 20138
+pub const ROUTED_PORT: u16 = 20139
+pub const RPM: u32 = 30
+pub const BODY_LIMIT: u64 = 128 * 1024
+pub const CATALOG_LIMIT: u64 = 12 * 1024 * 1024
+pub const ANSWER_LIMIT: u64 = 4 * 1024 * 1024
+pub const STATE_LIMIT: u64 = 4 * 1024 * 1024
+pub const VERSION: str = "0.1.0-alpha.1"
+
+pub fn err(msg: str) -> Err {
+    Err { msg: msg.clone() }
+}
+
+pub fn now_secs() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 { 0 } else { ns.to_u64() / 1_000_000_000 }
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}
+
+pub fn monotonic_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+pub fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Err } {
+    try {
+        std.sys.Random.bytes(n)?
+    } catch {
+        std.os.Errno { .. } => fail Err { msg: "random unavailable" },
+    }
+}
+
+pub fn random_u64() -> u64 needs { std.sys.Random } fails { Err } {
+    let b = random_bytes(8)?
+    let x: u64 = 0
+    for i in 0..8 {
+        x = (x << 8) | b[i].to_u64()
+    }
+    x
+}
+
+pub fn random_epoch() -> str needs { std.sys.Random } fails { Err } {
+    let b = random_bytes(16)?
+    hex_lower(b)
+}
+
+pub fn hex_lower(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..bytes.len() {
+        let v = bytes[i].to_u64()
+        out.push(digits[(v >> 4)..(v >> 4) + 1])
+        out.push(digits[(v & 15)..(v & 15) + 1])
+    }
+    out
+}
+
+pub fn parse_u64(text: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+pub fn parse_u32(text: str) -> Option<u32> {
+    if parse_u64(text) is .Some(v) && v <= std.u32.MAX {
+        .Some(v.to_u32())
+    } else {
+        .None
+    }
+}
+
+pub fn parse_u16(text: str) -> Option<u16> {
+    if parse_u64(text) is .Some(v) && v <= std.u16.MAX {
+        .Some(v.to_u16())
+    } else {
+        .None
+    }
+}
+
+pub fn parse_f64(text: str) -> Option<f64> {
+    try {
+        .Some(std.num.parse_f64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn ascii_alnum(b: u8) -> bool {
+    ('0' <= b && b <= '9') || ('A' <= b && b <= 'Z') || ('a' <= b && b <= 'z')
+}
+
+pub fn ascii_alnum_lower(b: u8) -> bool {
+    ('0' <= b && b <= '9') || ('a' <= b && b <= 'z')
+}
+
+pub fn ascii_upper(b: u8) -> bool {
+    'A' <= b && b <= 'Z'
+}
+
+pub fn ascii_digit(b: u8) -> bool {
+    '0' <= b && b <= '9'
+}
+
+pub fn ascii_hex_lower(b: u8) -> bool {
+    ('0' <= b && b <= '9') || ('a' <= b && b <= 'f')
+}
+
+pub fn ascii_graphic(b: u8) -> bool {
+    b >= 33 && b <= 126
+}
+
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    // Constant-time compare keeps bearer key checks from leaking a prefix match.
+    let diff: u8 = 0
+    for i in 0..a.len() {
+        diff = diff | (a[i] ^ b[i])
+    }
+    diff == 0
+}
+
+pub fn read_stdin_limited(max: u64) -> Vec<u8> needs { std.sys.Stdio } fails { Err } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    while buf.len() < max {
+        let n: u64 = try {
+            std.sys.Stdio.read_in(mut buf)?
+        } catch {
+            std.sys.IoError { .. } => fail Err { msg: "cannot read stdin" },
+        }
+        if n == 0 {
+            break
+        }
+    }
+    let all = buf.into_vec()
+    if all.len() > max {
+        std.slice.to_vec(all.view_range(0, max))
+    } else {
+        all
+    }
+}
+
+pub fn write_stdout(text: str) needs { std.sys.Stdio } fails { Err } {
+    try {
+        std.sys.Stdio.write_out(text)?
+    } catch {
+        std.sys.IoError { .. } => fail Err { msg: "cannot write stdout" },
+    }
+}

@@ -1,0 +1,107 @@
+//! A local operator can stop use of a credential without touching the ledger.
+//! No key material or refresh tokens belong in the lease.
+namespace rr.lease
+
+const INVALID: str = "credential lease missing, expired or invalid"
+
+pub struct Lease {
+    pub path: str
+    pub original: Vec<u8>
+    pub expires_at: u64
+    pub deadline_ns: u64
+}
+
+pub struct Grant {
+    pub now: u64
+    pub expires_at: u64
+    pub unchanged: bool
+}
+
+fn epoch() -> Option<u64> needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 {
+        .None
+    } else {
+        .Some(ns.to_u64() / 1_000_000_000)
+    }
+}
+
+pub fn open(path: str) -> Lease needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { rr.Err } {
+    let original = rr.fsx.read_private(path, 512) ?? fail rr.Err { msg: INVALID }
+    let root = rr.wire.parse_value(original) ?? fail rr.Err { msg: INVALID }
+    let .Some(o) = rr.wire.obj_of(root) else {
+        fail rr.Err { msg: INVALID }
+    }
+    if !rr.wire.strict_shape(o, ["revision", "expires_at"], ["revision", "expires_at"]) {
+        fail rr.Err { msg: INVALID }
+    }
+    let .Some(rev_val) = rr.wire.get_field(o, "revision") else {
+        fail rr.Err { msg: INVALID }
+    }
+    let .Some(revision) = rev_val.as_str() else {
+        fail rr.Err { msg: INVALID }
+    }
+    let .Some(exp_val) = rr.wire.get_field(o, "expires_at") else {
+        fail rr.Err { msg: INVALID }
+    }
+    let .Some(expires_at) = exp_val.as_u64() else {
+        fail rr.Err { msg: INVALID }
+    }
+    if revision.len() < 1 || revision.len() > 64 {
+        fail rr.Err { msg: INVALID }
+    }
+    for i in 0..revision.len() {
+        let b = revision.byte(i)
+        if !(rr.ascii_alnum(b) || b == '-' || b == '_' || b == '.') {
+            fail rr.Err { msg: INVALID }
+        }
+    }
+    let started = std.sys.Clock.now()
+    let .Some(now) = epoch() else {
+        fail rr.Err { msg: INVALID }
+    }
+    if !policy.active(now, expires_at, true) {
+        fail rr.Err { msg: INVALID }
+    }
+    let delta = expires_at - now
+    let span_ns = if delta > (std.u64.MAX - started) / 1_000_000_000 {
+        fail rr.Err { msg: INVALID }
+    } else {
+        delta * 1_000_000_000
+    }
+    Lease {
+        path: path.clone(),
+        original,
+        expires_at,
+        deadline_ns: started + span_ns,
+    }
+}
+
+pub fn expires_at(l: Lease) -> u64 {
+    l.expires_at
+}
+
+pub fn active(l: Lease, closed: bool) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    evidence(l, closed) is .Some(_)
+}
+
+pub fn evidence(l: Lease, closed: bool) -> Option<Grant> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    if closed {
+        return .None
+    }
+    let same = matches_original(l.original, l.path)
+    let .Some(now) = epoch() else {
+        return .None
+    }
+    if std.sys.Clock.now() < l.deadline_ns && policy.active(now, l.expires_at, same) {
+        return .Some(Grant { now, expires_at: l.expires_at, unchanged: same })
+    }
+    .None
+}
+
+priv fn matches_original(original: Vec<u8>, path: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let .Some(current) = rr.fsx.read_private(path, 512) else {
+        return false
+    }
+    std.bytes.eq(current, original)
+}

@@ -1,0 +1,102 @@
+//! Buffered HTTP client helpers over pkg/http's shared Client service.
+namespace rr.httpc
+
+pub struct Timeout {
+    pub connect_ms: u64
+    pub headers_ms: u64
+    pub total_ms: u64
+    pub idle_ms: u64
+}
+
+pub fn timeout(ms: u64) -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: 3000, headers_ms: ms, total_ms: ms, idle_ms: ms }
+}
+
+pub fn default_request(url: str, timeout_ms: u64, max_bytes: u64) -> http.ClientRequest {
+    http.ClientRequest.get(url)
+        .with_timeout(timeout(timeout_ms))
+        .with_max_response_bytes(max_bytes)
+}
+
+pub fn with_headers(move req: http.ClientRequest, headers: [(str, str)]) -> Option<http.ClientRequest> {
+    let out = req
+    for h in headers {
+        let next = try {
+            out.with_added_header(h.0, h.1)?
+        } catch {
+            _ => return .None,
+        }
+        out = next
+    }
+    .Some(out)
+}
+
+pub fn get(url: str, headers: [(str, str)], timeout_ms: u64, max_bytes: u64) -> Option<http.ClientResponse> needs { http.Client } {
+    let r = default_request(url, timeout_ms, max_bytes)
+    let .Some(r2) = with_headers(move r, headers) else {
+        return .None
+    }
+    try {
+        .Some(http.Client.execute(r2)?)
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => .None,
+    }
+}
+
+pub fn post(
+    url: str,
+    body: str,
+    headers: [(str, str)],
+    timeout_ms: u64,
+    max_bytes: u64,
+) -> Option<http.ClientResponse> needs { http.Client } {
+    let r = http.ClientRequest.post(url)
+        .with_text_body(body)
+        .with_timeout(timeout(timeout_ms))
+        .with_max_response_bytes(max_bytes)
+    let .Some(r2) = with_headers(move r, headers) else {
+        return .None
+    }
+    try {
+        .Some(http.Client.execute(r2)?)
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => .None,
+    }
+}
+
+/// Distinguishes connect failure from a send/receive failure for local clients.
+pub enum PostResult {
+    Reply { status: u16, headers: http.ClientHeaders, body: Vec<u8> }
+    ConnectFailed
+    Failed
+}
+
+pub fn post_local(
+    url: str,
+    body: str,
+    headers: [(str, str)],
+    timeout_ms: u64,
+    max_bytes: u64,
+) -> PostResult needs { http.Client } {
+    let r = http.ClientRequest.post(url)
+        .with_text_body(body)
+        .with_timeout(timeout(timeout_ms))
+        .with_max_response_bytes(max_bytes)
+    let .Some(r2) = with_headers(move r, headers) else {
+        return PostResult.Failed
+    }
+    let resp = try {
+        http.Client.execute(r2)?
+    } catch {
+        http.ClientError.Request { kind, .. } => {
+            match kind {
+                http.RequestError.Connect { .. } | http.RequestError.Dns { .. } => return PostResult.ConnectFailed,
+                _ => return PostResult.Failed,
+            }
+        },
+        http.ClientError.Response { status, headers, body, .. } => {
+            return PostResult.Reply { status, headers, body }
+        },
+    }
+    PostResult.Reply { status: resp.status, headers: resp.headers, body: resp.body }
+}

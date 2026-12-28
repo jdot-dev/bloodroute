@@ -1,0 +1,488 @@
+//! Explicit, fixed partitions. One ledger and one in-flight request per lane.
+namespace rr.pool
+
+const INVALID: str = "invalid pool, check private files, lanes and aggregate budget"
+const KEYS: str = "pool requires distinct client keys and separate provider credentials"
+
+pub struct PoolLane {
+    pub model: str
+    pub requests: u32
+    pub port: u16
+    pub ledger: str
+    pub lease: str
+    pub client_env: str,
+    pub provider_env: str,
+}
+
+pub struct Pool {
+    pub limit: u32
+    pub lanes: Vec<PoolLane>
+}
+
+fn parse_lane(v: std.json.Value) -> Option<PoolLane> {
+    let o = rr.wire.obj_of(v)?
+    if !rr.wire.strict_shape(
+        o,
+        ["model", "requests", "port", "ledger", "lease", "client_env", "provider_env"],
+        ["model", "requests", "port", "ledger", "lease", "client_env", "provider_env"],
+    ) {
+        return .None
+    }
+    let model = rr.wire.get_field(o.clone(), "model")?.as_str()?
+    let req64 = rr.wire.get_field(o.clone(), "requests")?.as_u64()?
+    if req64 > std.u32.MAX { return .None }
+    let port64 = rr.wire.get_field(o.clone(), "port")?.as_u64()?
+    if port64 > std.u16.MAX { return .None }
+    let ledger = rr.wire.get_field(o.clone(), "ledger")?.as_str()?
+    let lease = rr.wire.get_field(o.clone(), "lease")?.as_str()?
+    let client_env = rr.wire.get_field(o.clone(), "client_env")?.as_str()?
+    let provider_env = rr.wire.get_field(o, "provider_env")?.as_str()?
+    .Some(PoolLane {
+        model,
+        requests: req64.to_u32(),
+        port: port64.to_u16(),
+        ledger,
+        lease,
+        client_env,
+        provider_env,
+    })
+}
+
+pub fn parse_pool(bytes: [u8]) -> Option<Pool> {
+    let root = rr.wire.parse_value(bytes)?
+    let o = rr.wire.obj_of(root)?
+    if !rr.wire.strict_shape(o, ["limit", "lanes"], ["limit", "lanes"]) {
+        return .None
+    }
+    let lim64 = rr.wire.get_field(o.clone(), "limit")?.as_u64()?
+    if lim64 > std.u32.MAX { return .None }
+    let lvals = rr.wire.arr_of(rr.wire.get_field(o, "lanes")?)?
+    let lanes: Vec<PoolLane> = []
+    for lv in lvals {
+        lanes.push(parse_lane(lv)?)
+    }
+    .Some(Pool { limit: lim64.to_u32(), lanes })
+}
+
+fn variable_ok(s: str) -> bool {
+    if s.len() < 4 || s.len() > 96 || !s.starts_with("RR_") {
+        return false
+    }
+    if s == "RR_RATTLE" || s == "RR_RATTLE_SHA256" || s == "RR_MODEL"
+        || s == "RR_LEDGER" || s == "RR_PORT" || s == "RR_MAX_REQUESTS" || s == "RR_LEASE"
+    {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(rr.ascii_upper(b) || rr.ascii_digit(b) || b == '_') {
+            return false
+        }
+    }
+    true
+}
+
+fn in_us(xs: Vec<u16>, x: u16) -> bool {
+    for y in xs {
+        if y == x {
+            return true
+        }
+    }
+    false
+}
+
+fn in_ss(xs: Vec<str>, x: str) -> bool {
+    for y in xs {
+        if y == x {
+            return true
+        }
+    }
+    false
+}
+
+pub fn validate(pool: Pool) -> (u32, Vec<rr.checker.Decision>) fails { rr.Err } {
+    if pool.limit < 1 || pool.limit > 256 || pool.lanes.len() < 1 || pool.lanes.len() > 16 {
+        fail rr.Err { msg: INVALID }
+    }
+    let ports: Vec<u16> = []
+    let paths: Vec<str> = []
+    let clients: Vec<str> = []
+    let left = pool.limit
+    let decisions: Vec<rr.checker.Decision> = []
+    for lane in pool.lanes {
+        rr.validate_budget(lane.model, lane.requests)?
+        let (ok, next) = policy.allocate(left, lane.requests)
+        let port_dup = in_us(ports.clone(), lane.port)
+        let path_dup = in_ss(paths.clone(), lane.ledger) || in_ss(paths.clone(), lane.lease) || lane.ledger == lane.lease
+        let client_dup = in_ss(clients.clone(), lane.client_env)
+        if !ok
+            || lane.port == 0
+            || port_dup
+            || !std.path.is_abs(lane.ledger)
+            || !std.path.is_abs(lane.lease)
+            || path_dup
+            || !variable_ok(lane.client_env)
+            || !variable_ok(lane.provider_env)
+            || client_dup
+        {
+            fail rr.Err { msg: INVALID }
+        }
+        ports.push(lane.port)
+        paths.push(lane.ledger.clone())
+        paths.push(lane.lease.clone())
+        clients.push(lane.client_env.clone())
+        decisions.push(rr.checker.allocation(left, lane.requests, (ok, next)))
+        left = next
+    }
+    for lane in pool.lanes {
+        if in_ss(clients.clone(), lane.provider_env) {
+            fail rr.Err { msg: KEYS }
+        }
+    }
+    (left, decisions)
+}
+
+pub fn status(pool: Pool, unassigned: u32, checker: Option<rr.checker.Checker>) -> std.json.Value needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Process,
+} fails { rr.Err } {
+    let ledgers: Vec<rr.ledger.Ledger> = []
+    for lane in pool.lanes {
+        let opened = try {
+            std.Option<rr.ledger.Ledger>.Some(rr.ledger.open(lane.ledger, lane.model, lane.requests)?)
+        } catch {
+            e => {
+                close_ledgers(move ledgers)
+                fail e
+            },
+        }
+        let .Some(l) = opened else {
+            close_ledgers(move ledgers)
+            fail rr.Err { msg: INVALID }
+        }
+        ledgers.push(l)
+    }
+    let rows: Vec<std.json.Value> = []
+    let remaining_total: u64 = 0
+    let pending_total: u64 = 0
+    for i in 0..pool.lanes.len() {
+        let lane = pool.lanes[i]
+        let ledger = ledgers[i]
+        if checker is .Some(c) {
+            rr.gateway.audit_ledger(ledger, c)?
+        }
+        remaining_total += rr.ledger.remaining(ledger).to_u64()
+        let halt = rr.ledger.halted(ledger)
+        if halt {
+            pending_total += 1
+        }
+        let row = rr.ledger.status_json(ledger, lane.model, lane.requests)
+        let row = insert_field(row, "port", rr.wire.vu64(lane.port.to_u64()))
+        let lease_ok: Option<rr.lease.Lease> = try {
+            std.Option<rr.lease.Lease>.Some(rr.lease.open(lane.lease)?)
+        } catch {
+            _ => std.Option<rr.lease.Lease>.None,
+        }
+        let valid = lease_ok is .Some(_)
+        let row = insert_field(row, "lease_valid", rr.wire.vb(valid))
+        rows.push(row)
+    }
+    close_ledgers(move ledgers)
+    let limit64 = pool.limit.to_u64()
+    let used = limit64 - remaining_total - unassigned.to_u64()
+    let settled = used - pending_total
+    let out = std.json.object()
+    out.push("limit", rr.wire.vu64(limit64))
+    out.push("unassigned", rr.wire.vu64(unassigned.to_u64()))
+    out.push("remaining", rr.wire.vu64(remaining_total))
+    out.push("debited", rr.wire.vu64(used))
+    out.push("settled", rr.wire.vu64(settled))
+    out.push("pending", rr.wire.vu64(pending_total))
+    out.push("lanes", rr.wire.array_of(rows))
+    out.push("rattle_verified", rr.wire.vb(checker is .Some(_)))
+    rr.wire.vobj(move out)
+}
+
+fn close_ledgers(move ledgers: Vec<rr.ledger.Ledger>) needs { std.sys.Fs } {
+    loop {
+        let next = try {
+            ledgers.pop()?
+        } catch {
+            std.NotFound { .. } => break,
+        }
+        rr.ledger.close(move next)
+    }
+}
+
+fn insert_field(move v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys.get(i) == key {
+                    values.set(i, value.clone())
+                    return .Object { keys, values }
+                }
+            }
+            keys.push(key.clone())
+            values.push(value.clone())
+            .Object { keys, values }
+        },
+        other => other,
+    }
+}
+
+fn cleanup_lanes(move lanes: Vec<rr.gateway.Lane>) needs { std.sys.Fs } {
+    loop {
+        let next = try {
+            lanes.pop()?
+        } catch {
+            std.NotFound { .. } => break,
+        }
+        rr.ledger.close(move next.ledger)
+    }
+}
+
+fn close_fds(move fds: Vec<i32>) needs { std.sys.Fs } {
+    loop {
+        let next = try {
+            fds.pop()?
+        } catch {
+            std.NotFound { .. } => break,
+        }
+        rr.fsx.close_raw(next)
+    }
+}
+
+pub struct LaneArg {
+    pub listener: i32
+    pub lane: std.sync.Shared<std.sync.Mutex<rr.gateway.Lane>>
+    pub rate: std.sync.Shared<std.sync.Mutex<Vec<u64>>>
+}
+
+fn lane_thread_entry(move arg: LaneArg) -> u8 needs {
+    std.sys.Net,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Poll,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+    http.HostLookup,
+    std.sys.Threads,
+} {
+    let LaneArg { listener, lane, rate } = arg
+    let ok = try {
+        provide {
+            http.Client.Reactor(
+                http.ClientReactorConfig.default()
+                    .with_allow_http(true)
+                    .with_allow_private_ips(true),
+            )
+        } {
+            rr.gateway.serve_listener(lane, listener, rate)?
+        }
+        true
+    } catch {
+        _ => false,
+    }
+    std.sync.Shared.release_mutex(lane)
+    std.sync.Shared.release_mutex(rate)
+    if ok { 0 } else { 1 }
+}
+
+fn spawn_lane_thread(listener: i32, move state: std.sync.Shared<std.sync.Mutex<rr.gateway.Lane>>, rate: view std.sync.Shared<std.sync.Mutex<Vec<u64>>>) -> std.sys.Thread<u8> needs {
+    std.sys.Threads,
+    std.sys.Net,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Process,
+    http.Client,
+    std.sys.Poll,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+    http.HostLookup,
+    std.sys.Random,
+} {
+    let share_rate = std.sync.Shared.share(rate)
+    let arg = LaneArg { listener, lane: state, rate: share_rate }
+    loop {
+        let res = std.sys.Thread.spawn(move arg, std.sys.Thread.Options {}, lane_thread_entry)
+        match res {
+            .Ok(t) => return t,
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg: got, error } = e
+                let _ = error
+                arg = got
+            },
+        }
+    }
+}
+
+pub fn run(path: str, status_only: bool) needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Threads,
+    http.Client,
+    std.sys.Poll,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+    http.HostLookup,
+} fails { rr.Err } {
+    let .Some(bytes) = rr.fsx.read_private(path, 65_536) else {
+        fail rr.Err { msg: INVALID }
+    }
+    let .Some(pool) = parse_pool(bytes) else {
+        fail rr.Err { msg: INVALID }
+    }
+    let (left, decisions) = validate(clone_pool(pool))?
+    let checker = rr.checker.configured()?
+    if checker is .Some(c) {
+        if !rr.checker.verify(c, decisions) {
+            fail rr.Err { msg: "Rattle pool validation failed" }
+        }
+    }
+    if status_only {
+        let value = status(clone_pool(pool), left, checker)?
+        let value = rr.wire.sort_keys(move value)
+        rr.write_stdout("${value.encode()}\n")?
+        return
+    }
+    if std.sys.Env.var("RR_LEASE") is .Some(_) {
+        fail rr.Err { msg: "pool leases belong in the manifest, unset RR_LEASE" }
+    }
+    let configs: Vec<rr.config.Config> = []
+    for l in pool.lanes {
+        let lane = clone_lane(l)
+        let .Some(client) = std.sys.Env.var(lane.client_env) else {
+            fail rr.Err { msg: KEYS }
+        }
+        let .Some(provider) = std.sys.Env.var(lane.provider_env) else {
+            fail rr.Err { msg: KEYS }
+        }
+        let cfg = rr.config.Config {
+            model: lane.model,
+            client,
+            provider,
+            port: lane.port,
+            requests: lane.requests,
+        }
+        for other in configs {
+            if other.client == cfg.client || other.provider == cfg.client || other.client == cfg.provider {
+                fail rr.Err { msg: KEYS }
+            }
+        }
+        configs.push(cfg)
+    }
+    let lanes: Vec<rr.gateway.Lane> = []
+    for i in 0..configs.len() {
+        let cfg = rr.config.clone_config(configs[i])
+        let n = pool.lanes[i]
+        let lane = try {
+            rr.gateway.new_lane(cfg, n.ledger)?
+        } catch {
+            e => {
+                cleanup_lanes(move lanes)
+                fail e
+            },
+        }
+        lanes.push(lane)
+    }
+    // Audit, attach leases and checkers before binding.
+    for i in 0..lanes.len() {
+        let lane = lanes[i]
+        if checker is .Some(c) {
+            let audited = try {
+                rr.gateway.audit_ledger(lane.ledger, c)?
+                true
+            } catch {
+                e => {
+                    cleanup_lanes(move lanes)
+                    fail e
+                },
+            }
+            let _ = audited
+        }
+    }
+    for i in 0..lanes.len() {
+        let n = pool.lanes[i]
+        let lease = try {
+            rr.lease.open(n.lease)?
+        } catch {
+            e => {
+                cleanup_lanes(move lanes)
+                fail e
+            },
+        }
+        lanes[i].lease = .Some(lease)
+        if checker is .Some(c) {
+            lanes[i].checker = .Some(rr.checker.clone_checker(c))
+        }
+    }
+    // Bind every loopback port before accepting requests anywhere.
+    let fds: Vec<i32> = []
+    for lane in pool.lanes {
+        let addr = std.sys.SocketAddr.localhost(lane.port)
+        let listener = try {
+            std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        } catch {
+            std.sys.IoError { .. } => {
+                close_fds(move fds)
+                cleanup_lanes(move lanes)
+                fail rr.Err { msg: "cannot bind all loopback pool ports" }
+            },
+        }
+        fds.push(std.os.into_raw(move listener))
+    }
+    std.sys.Stdio.eprintln("RattleRoute serving ${lanes.len()} independent loopback lanes")
+    let shared_rate = std.sync.Shared.new_mutex<Vec<u64>>([])
+    let threads: Vec<std.sys.Thread<u8>> = Vec.new_linear<std.sys.Thread<u8>>()
+    for _ in 0..lanes.len() {
+        let lane = lanes.pop() ?? break
+        let raw = fds.pop() ?? 0
+        let state = std.sync.Shared.new_mutex<rr.gateway.Lane>(lane)
+        let t = spawn_lane_thread(raw, move state, shared_rate)
+        threads.push_linear(move t)
+    }
+    std.sync.Shared.release_mutex(shared_rate)
+    for _ in 0..Vec.len_linear(threads) {
+        let t = try {
+            threads.pop_linear()?
+        } catch {
+            std.NotFound { .. } => break,
+        }
+        let _ = std.sys.Thread.join(move t)
+    }
+    threads.drain_with { move t => { let _ = std.sys.Thread.join(move t) } }
+    fail rr.Err { msg: "pool listener stopped" }
+}
+
+fn clone_lane(l: PoolLane) -> PoolLane {
+    PoolLane {
+        model: l.model.clone(),
+        requests: l.requests,
+        port: l.port,
+        ledger: l.ledger.clone(),
+        lease: l.lease.clone(),
+        client_env: l.client_env.clone(),
+        provider_env: l.provider_env.clone(),
+    }
+}
+
+pub fn clone_pool(p: Pool) -> Pool {
+    let lanes: Vec<PoolLane> = []
+    for l in p.lanes {
+        lanes.push(clone_lane(l))
+    }
+    Pool { limit: p.limit, lanes }
+}

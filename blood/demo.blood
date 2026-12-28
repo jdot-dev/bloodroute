@@ -1,0 +1,70 @@
+//! Exercise the real journal without opening a socket or reading live settings.
+namespace rr.demo
+
+const MODEL: str = "example/demo:free"
+const LIMIT: u32 = 4
+
+pub fn run() needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { rr.Err } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let suffix = rr.random_epoch()?
+    let dir = "$base/rr-demo-$suffix"
+    let made = try {
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !made {
+        fail rr.Err { msg: "cannot create a private demo directory" }
+    }
+    let resolved = try {
+        std.sys.Fs.resolve(dir)?
+    } catch {
+        std.sys.IoError { .. } => {
+            remove_quiet(dir)
+            fail rr.Err { msg: "cannot resolve the demo directory" }
+        },
+    }
+    let path = "$resolved/ledger"
+    rr.ledger.init(path, MODEL, LIMIT)?
+    rr.write_stdout("Offline demo (no provider requests)\n")?
+    let first = rr.ledger.open(path, MODEL, LIMIT)?
+    rr.write_stdout("New ledger      remaining=${rr.ledger.remaining(first)} state=${rr.ledger.state(first)}\n")?
+    let l1 = first
+    let debit = try {
+        rr.ledger.begin(mut l1, 1, true, true)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !debit {
+        rr.ledger.close(move l1)
+        remove_quiet(resolved)
+        fail rr.Err { msg: "demo debit failed" }
+    }
+    rr.ledger.close(move l1)
+    let l2 = rr.ledger.open(path, MODEL, LIMIT)?
+    rr.write_stdout("After reopen    remaining=${rr.ledger.remaining(l2)} state=${rr.ledger.state(l2)}\n")?
+    let blocked = try {
+        rr.ledger.begin(mut l2, 1, true, true)?
+        false
+    } catch {
+        rr.Failure.Halted => true,
+        _ => false,
+    }
+    rr.ledger.close(move l2)
+    remove_quiet(resolved)
+    if !blocked {
+        fail rr.Err { msg: "expected the pending debit to block another request" }
+    }
+    rr.write_stdout("Retry blocked. The first request has no verified receipt.\n")?
+}
+
+fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

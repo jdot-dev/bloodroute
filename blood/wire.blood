@@ -1,0 +1,877 @@
+//! Strict, allowlisted wire validation for the checked OpenRouter gateway.
+//! Prices and costs keep their exact JSON spelling through Cursor.raw().
+namespace rr.wire
+
+pub struct Obj {
+    pub keys: Vec<str>,
+    pub values: Vec<std.json.Value>,
+}
+
+pub fn in_list(xs: [str], x: str) -> bool {
+    for y in xs {
+        if y == x {
+            return true
+        }
+    }
+    false
+}
+
+pub fn obj_of(v: std.json.Value) -> Option<Obj> {
+    match v {
+        .Object { keys, values } => {
+            let ks: Vec<str> = []
+            let vs: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                ks.push(keys.get(i).clone())
+                vs.push(values.get(i).clone())
+            }
+            .Some(Obj { keys: ks, values: vs })
+        },
+        _ => .None,
+    }
+}
+
+pub fn arr_of(v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                out.push(items.get(i).clone())
+            }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+pub fn get_field(o: Obj, key: str) -> Option<std.json.Value> {
+    for i in 0..o.keys.len() {
+        if o.keys[i] == key {
+            return .Some(o.values[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn has_field(o: Obj, key: str) -> bool {
+    for i in 0..o.keys.len() {
+        if o.keys[i] == key {
+            return true
+        }
+    }
+    false
+}
+
+/// Accepts only allowed keys, rejects duplicates and requires every required key.
+pub fn strict_shape(o: Obj, allowed: [str], required: [str]) -> bool {
+    for i in 0..o.keys.len() {
+        if !in_list(allowed, o.keys[i]) {
+            return false
+        }
+        for j in 0..i {
+            if o.keys[j] == o.keys[i] {
+                return false
+            }
+        }
+    }
+    for r in required {
+        if !has_field(o, r) {
+            return false
+        }
+    }
+    true
+}
+
+/// Rejects duplicate known keys; unknown keys may repeat as serde ignores them.
+pub fn unique_known(o: Obj, known: [str]) -> bool {
+    for i in 0..o.keys.len() {
+        if !in_list(known, o.keys[i]) {
+            continue
+        }
+        for j in 0..i {
+            if o.keys[j] == o.keys[i] {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn parse_value(bytes: [u8]) -> Option<std.json.Value> {
+    try {
+        .Some(std.json.decode_bytes<std.json.Value>(bytes)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub fn vstr(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+pub fn vu64(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+pub fn vb(n: bool) -> std.json.Value {
+    .Bool { value: n }
+}
+
+pub fn vnull() -> std.json.Value {
+    .Null
+}
+
+pub fn vobj(move o: std.json.ObjectBuilder) -> std.json.Value {
+    std.json.ObjectBuilder.finish(move o)
+}
+
+/// Rebuilds a value with object keys in byte order, matching serde_json's BTreeMap output.
+pub fn sort_keys(move v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let pairs: Vec<(str, std.json.Value)> = []
+            for i in 0..keys.len() {
+                pairs.push((keys[i].clone(), sort_keys(move values[i].clone())))
+            }
+            pairs.sort_by { a, b => std.text.cmp(a.0, b.0) }
+            let o = std.json.object()
+            for p in pairs {
+                o.push(p.0.clone(), p.1.clone())
+            }
+            vobj(move o)
+        },
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                out.push(sort_keys(move items[i].clone()))
+            }
+            array_of(out)
+        },
+        other => other,
+    }
+}
+
+pub fn array_of(xs: Vec<std.json.Value>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for x in xs {
+        items.push(x.clone())
+    }
+    .List { items }
+}
+
+pub fn pairs_object(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for p in pairs {
+        o.push(p.0.clone(), p.1.clone())
+    }
+    std.json.ObjectBuilder.finish(move o)
+}
+
+// --- JSON pointer helpers keeping exact source bytes -----------------------
+
+priv fn cursor_at_path(bytes: [u8], path: [str]) -> Option<std.json.Cursor> {
+    let c = std.json.Cursor.new(bytes)
+    for i in 0..path.len() {
+        let step = try {
+            c.get_field(path[i])?
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if step is .Some(next) {
+            c = next
+        } else {
+            return .None
+        }
+    }
+    .Some(c)
+}
+
+/// Value bytes with only the surrounding JSON string quotes removed.
+pub fn price_bytes_raw(raw: [u8]) -> Vec<u8> {
+    if raw.len() >= 2 && raw[0] == '"' && raw[raw.len() - 1] == '"' {
+        std.slice.to_vec(raw[1..raw.len() - 1])
+    } else {
+        std.slice.to_vec(raw)
+    }
+}
+
+pub fn price_bytes_at(bytes: [u8], path: [str]) -> Option<Vec<u8>> {
+    let .Some(c) = cursor_at_path(bytes, path) else {
+        return .None
+    }
+    let raw = try {
+        c.raw()?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    .Some(price_bytes_raw(raw))
+}
+
+// --- Zero/*Charges* validation ---------------------------------------------
+
+priv fn key_ok(key: str) -> bool {
+    if key.len() == 0 || key.len() > 96 {
+        return false
+    }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if !(rr.ascii_alnum(b) || b == '_' || b == '-' || b == '.') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn raw_is_null(raw: [u8]) -> bool {
+    raw.len() == 4 && raw[0] == 'n' && raw[1] == 'u' && raw[2] == 'l' && raw[3] == 'l'
+}
+
+priv fn charges_inner(bytes: [u8], receipt: bool) -> Option<Vec<(str, std.json.Value)>> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(bytes)
+    if !(c.kind()? is .Object) {
+        return .None
+    }
+    let it = c
+    let keys: Vec<str> = []
+    let vals: Vec<std.json.Value> = []
+    let missing_aggregate = false
+    loop {
+        let step = it.next_field()?
+        if step is .Some(f) {
+            let key = f.key_str()?
+            if !key_ok(key) || keys.len() >= 64 {
+                return .None
+            }
+            for k in keys {
+                if k == key {
+                    return .None
+                }
+            }
+            let raw = f.value.raw()?
+            if raw_is_null(raw) {
+                if receipt && key == "upstream_inference_cost" && !missing_aggregate {
+                    missing_aggregate = true
+                } else {
+                    return .None
+                }
+            } else {
+                let price = price_bytes_raw(raw)
+                if !policy.explicit_zero(price) {
+                    return .None
+                }
+                let val = std.json.Value.parse_bytes(raw)?
+                keys.push(key.clone())
+                vals.push(move val)
+            }
+        } else {
+            break
+        }
+    }
+    let has_prompt = key_in(keys, "upstream_inference_prompt_cost")
+    let has_completion = key_in(keys, "upstream_inference_completions_cost")
+    if !policy.itemized(missing_aggregate, has_prompt, has_completion) {
+        return .None
+    }
+    let pairs: Vec<(str, std.json.Value)> = []
+    for i in 0..keys.len() {
+        pairs.push((keys[i].clone(), vals[i].clone()))
+    }
+    pairs.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    .Some(pairs)
+}
+
+priv fn key_in(keys: Vec<str>, key: str) -> bool {
+    for k in keys {
+        if k == key {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates a `pricing` or `cost_details` object and returns its keys sorted as BTreeMap did.
+pub fn charges_from_bytes(bytes: [u8], receipt: bool) -> Option<Vec<(str, std.json.Value)>> {
+    try {
+        charges_inner(bytes, receipt)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+// --- Catalog quote ----------------------------------------------------------
+
+priv fn raw_row_for(bytes: [u8], model: str) -> Option<Vec<u8>> {
+    let root_c = std.json.Cursor.new(bytes)
+    let data_c = try {
+        root_c.field("data")?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let items = data_c
+    loop {
+        let step: Option<std.json.Cursor> = try {
+            items.next_elem()?
+        } catch {
+            std.json.Bad { .. } => return .None,
+        }
+        if step is .Some(e) {
+            let id = try {
+                e.field("id")?.as_str()?
+            } catch {
+                std.json.Bad { .. } => return .None,
+            }
+            if id == model {
+                let raw = try {
+                    e.raw()?
+                } catch {
+                    std.json.Bad { .. } => return .None,
+                }
+                return .Some(std.slice.to_vec(raw))
+            }
+        } else {
+            break
+        }
+    }
+    .None
+}
+
+pub fn quote(bytes: [u8], model: str) -> Option<std.json.Value> {
+    let root = parse_value(bytes)?
+    let top = obj_of(root)?
+    if !unique_known(top, ["data"]) {
+        return .None
+    }
+    let .Some(data_val) = get_field(top, "data") else {
+        return .None
+    }
+    let rows = arr_of(data_val)?
+    // Every row must identify itself; duplicates of the wanted model are ambiguous.
+    let matched: Option<std.json.Value> = .None
+    for row in rows {
+        let row_obj = obj_of(row.clone())?
+        if !unique_known(row_obj, ["id"]) {
+            return .None
+        }
+        let .Some(id_val) = get_field(row_obj, "id") else {
+            return .None
+        }
+        let .Some(id) = id_val.as_str() else {
+            return .None
+        }
+        if id == model {
+            if matched is .Some(_) {
+                return .None
+            }
+            matched = .Some(row.clone())
+        }
+    }
+    let .Some(row) = matched else {
+        return .None
+    }
+    let row_bytes = raw_row_for(bytes, model)?
+    let row_obj = obj_of(row)?
+    let .Some(_pricing_val) = get_field(row_obj, "pricing") else {
+        return .None
+    }
+    let .Some(c) = cursor_at_path(row_bytes, ["pricing"]) else {
+        return .None
+    }
+    let pricing_raw = try {
+        c.raw()?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let .Some(pricing_entries) = charges_from_bytes(pricing_raw, false) else {
+        return .None
+    }
+    if !key_in2(pricing_entries, "prompt") || !key_in2(pricing_entries, "completion") {
+        return .None
+    }
+    let .Some(arch_val) = get_field(row_obj, "architecture") else {
+        return .None
+    }
+    let arch = obj_of(arch_val)?
+    if !unique_known(arch, ["input_modalities", "output_modalities"]) {
+        return .None
+    }
+    let .Some(in_val) = get_field(arch, "input_modalities") else {
+        return .None
+    }
+    let .Some(out_val) = get_field(arch, "output_modalities") else {
+        return .None
+    }
+    if !str_list_has_text(in_val) || !str_list_has_text(out_val) {
+        return .None
+    }
+    for rejected in ["routes", "fallback", "fallbacks", "combo"] {
+        if has_field(row_obj, rejected) {
+            return .None
+        }
+    }
+    let out = std.json.object()
+    out.push("id", vstr("openrouter/$model"))
+    out.push("owned_by", vstr("openrouter"))
+    out.push("pricing", pairs_object(pricing_entries))
+    out.push("output_modalities", array_of([vstr("text")]))
+    .Some(vobj(move out))
+}
+
+fn key_in2(pairs: Vec<(str, std.json.Value)>, key: str) -> bool {
+    for p in pairs {
+        if p.0 == key {
+            return true
+        }
+    }
+    false
+}
+
+fn str_list_has_text(v: std.json.Value) -> bool {
+    let .Some(xs) = arr_of(v) else {
+        return false
+    }
+    for x in xs {
+        let .Some(s) = x.as_str() else {
+            return false
+        }
+        if s == "text" {
+            return true
+        }
+    }
+    false
+}
+
+// --- Checked gateway Chat request ------------------------------------------
+
+pub struct ChatMessage {
+    pub role: str,
+    pub content: str,
+}
+
+pub struct CheckedChat {
+    pub model: str,
+    pub messages: Vec<ChatMessage>,
+    pub max_tokens: u32,
+    pub temperature: Option<f64>,
+    pub temperature_text: Option<str>,
+    pub stream: bool,
+    pub allow_fallbacks: bool,
+    pub usage_include: bool,
+}
+
+fn parse_message(v: std.json.Value) -> Option<ChatMessage> {
+    let o = obj_of(v)?
+    if !unique_known(o, ["role", "content"]) {
+        return .None
+    }
+    let role = get_field(o, "role")?.as_str()?
+    let content = get_field(o, "content")?.as_str()?
+    .Some(ChatMessage { role, content })
+}
+
+fn zero_at_path(bytes: [u8], path: [str]) -> bool {
+    let .Some(raw) = price_bytes_at(bytes, path) else {
+        return false
+    }
+    policy.explicit_zero(raw)
+}
+
+fn max_price_zeroes(bytes: [u8]) -> bool {
+    zero_at_path(bytes, ["provider", "max_price", "prompt"])
+        && zero_at_path(bytes, ["provider", "max_price", "completion"])
+        && zero_at_path(bytes, ["provider", "max_price", "request"])
+}
+
+pub fn parse_checked_chat(bytes: [u8]) -> Option<CheckedChat> {
+    let root = parse_value(bytes)?
+    let o = obj_of(root)?
+    if !strict_shape(
+        o,
+        ["model", "messages", "max_tokens", "temperature", "stream", "provider", "usage"],
+        ["model", "messages", "max_tokens", "stream", "provider", "usage"],
+    ) {
+        return .None
+    }
+    let model = get_field(o, "model")?.as_str()?
+    let .Some(messages_val) = get_field(o, "messages") else {
+        return .None
+    }
+    let msg_vals = arr_of(messages_val)?
+    let msgs: Vec<ChatMessage> = []
+    for m in msg_vals {
+        msgs.push(parse_message(m)?)
+    }
+    let max_tokens64 = get_field(o, "max_tokens")?.as_u64()?
+    if max_tokens64 > std.u32.MAX {
+        return .None
+    }
+    let max_tokens = max_tokens64.to_u32()
+    let temperature: Option<f64> = .None
+    let temperature_text: Option<str> = .None
+    if has_field(o, "temperature") {
+        let tv = get_field(o, "temperature")?
+        let f = tv.as_f64()?
+        match tv {
+            .Number { value } => temperature_text = .Some(value.text),
+            _ => return .None,
+        }
+        temperature = .Some(f)
+    }
+    let stream = get_field(o, "stream")?.as_bool()?
+    let prov = obj_of(get_field(o, "provider")?)?
+    if !strict_shape(prov, ["allow_fallbacks", "max_price"], ["allow_fallbacks", "max_price"]) {
+        return .None
+    }
+    let allow_fallbacks = get_field(prov, "allow_fallbacks")?.as_bool()?
+    let .Some(mp) = get_field(prov, "max_price") else {
+        return .None
+    }
+    let mp_obj = obj_of(mp)?
+    if !strict_shape(mp_obj, ["prompt", "completion", "request"], ["prompt", "completion", "request"]) {
+        return .None
+    }
+    if !max_price_zeroes(bytes) {
+        return .None
+    }
+    let usage = obj_of(get_field(o, "usage")?)?
+    if !strict_shape(usage, ["include"], ["include"]) {
+        return .None
+    }
+    let usage_include = get_field(usage, "include")?.as_bool()?
+    .Some(CheckedChat {
+        model,
+        messages: msgs,
+        max_tokens,
+        temperature,
+        temperature_text,
+        stream,
+        allow_fallbacks,
+        usage_include,
+    })
+}
+
+pub fn chat_eligible(c: CheckedChat, model: str) -> bool {
+    if c.model != "openrouter/$model" || c.stream || c.allow_fallbacks || !c.usage_include {
+        return false
+    }
+    if c.temperature is .Some(t) {
+        if !(t >= 0.0 && t <= 2.0) {
+            return false
+        }
+    }
+    if c.messages.len() < 1 || c.messages.len() > 64 {
+        return false
+    }
+    for m in c.messages {
+        let ok_role = m.role == "user" || m.role == "assistant" || m.role == "system"
+        if !ok_role || m.content.trim().len() == 0 {
+            return false
+        }
+    }
+    let last = c.messages[c.messages.len() - 1]
+    last.role == "user"
+}
+
+pub fn chat_outbound(c: CheckedChat, model: str) -> std.json.Value {
+    let msg_vals: Vec<std.json.Value> = []
+    for m in c.messages {
+        let mo = std.json.object()
+        mo.push("role", vstr(m.role))
+        mo.push("content", vstr(m.content))
+        msg_vals.push(vobj(move mo))
+    }
+    let max_price = std.json.object()
+    max_price.push("prompt", vu64(0))
+    max_price.push("completion", vu64(0))
+    max_price.push("request", vu64(0))
+    let provider = std.json.object()
+    provider.push("allow_fallbacks", vb(false))
+    provider.push("max_price", vobj(move max_price))
+    let usage = std.json.object()
+    usage.push("include", vb(true))
+    let reasoning = std.json.object()
+    reasoning.push("enabled", vb(false))
+    let o = std.json.object()
+    o.push("model", vstr(model))
+    o.push("messages", array_of(msg_vals))
+    o.push("max_tokens", vu64(c.max_tokens.to_u64()))
+    o.push("stream", vb(false))
+    o.push("reasoning", vobj(move reasoning))
+    o.push("usage", vobj(move usage))
+    o.push("provider", vobj(move provider))
+    if c.temperature_text is .Some(tt) {
+        o.push("temperature", .Number { value: std.json.Number { text: tt.clone() } })
+    }
+    vobj(move o)
+}
+
+// --- Verified OpenRouter answer --------------------------------------------
+
+pub struct Evidence {
+    pub model_ok: bool,
+    pub byok: bool,
+    pub complete: bool,
+    pub balanced: bool,
+    pub cost: str,
+    pub prompt: u64,
+    pub completion: u64,
+    pub total: u64,
+    pub max_tokens: u32,
+    pub cached: u64,
+    pub reasoning: u64,
+}
+
+pub struct VerifiedAnswer {
+    pub body: std.json.Value,
+    pub evidence: Option<Evidence>,
+}
+
+fn replace_model(move v: std.json.Value, model: str) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys.get(i) == "model" {
+                    values.set(i, vstr(model))
+                    return .Object { keys, values }
+                }
+            }
+            keys.push("model".clone())
+            values.push(vstr(model))
+            .Object { keys, values }
+        },
+        other => other,
+    }
+}
+
+pub fn verified_answer(bytes: [u8], model: str, max_tokens: u32) -> Option<VerifiedAnswer> {
+    let answer = validate_response(bytes, model, max_tokens)?
+    let VerifiedAnswer { body, evidence } = answer
+    .Some(VerifiedAnswer {
+        body: replace_model(move body, "openrouter/$model"),
+        evidence,
+    })
+}
+
+pub fn verified_reply(bytes: [u8], model: str, max_tokens: u32) -> Option<std.json.Value> {
+    let answer = validate_response(bytes, "openrouter/$model", max_tokens)?
+    .Some(answer.body)
+}
+
+pub fn validate_response(bytes: [u8], model: str, max_tokens: u32) -> Option<VerifiedAnswer> {
+    let root = parse_value(bytes)?
+    let o = obj_of(root)?
+    if !unique_known(o, ["model", "usage", "cost", "choices", "error"]) {
+        return .None
+    }
+    if has_field(o, "error") {
+        return .None
+    }
+    let response_model = get_field(o, "model")?.as_str()?
+    let usage_val = get_field(o, "usage")?
+    let choices_val = get_field(o, "choices")?
+    let choice_list = arr_of(choices_val)?
+    if choice_list.len() != 1 {
+        return .None
+    }
+    let choice = obj_of(choice_list[0].clone())?
+    if !unique_known(choice, ["message", "finish_reason", "error"]) {
+        return .None
+    }
+    if has_field(choice, "error") {
+        return .None
+    }
+    let finish_reason = get_field(choice, "finish_reason")?.as_str()?
+    let message = obj_of(get_field(choice, "message")?)?
+    if !unique_known(message, ["role", "content", "tool_calls", "function_call", "refusal"]) {
+        return .None
+    }
+    for absent in ["tool_calls", "function_call", "refusal"] {
+        if has_field(message, absent) {
+            let v = get_field(message, absent)?
+            if !v.is_null() {
+                return .None
+            }
+        }
+    }
+    let role = get_field(message, "role")?.as_str()?
+    let content = get_field(message, "content")?.as_str()?
+
+    let usage = obj_of(usage_val)?
+    if !unique_known(
+        usage,
+        [
+            "prompt_tokens",
+            "completion_tokens",
+            "total_tokens",
+            "prompt_tokens_details",
+            "completion_tokens_details",
+            "cost",
+            "is_byok",
+            "cost_details",
+            "deferred_tools_details",
+        ],
+    ) {
+        return .None
+    }
+    if has_field(usage, "deferred_tools_details") {
+        return .None
+    }
+    let prompt = get_field(usage, "prompt_tokens")?.as_u64()?
+    let completion = get_field(usage, "completion_tokens")?.as_u64()?
+    let total = get_field(usage, "total_tokens")?.as_u64()?
+    let .Some(byok_val) = get_field(usage, "is_byok") else {
+        return .None
+    }
+    let byok = byok_val.as_bool()?
+    let .Some(cost_val) = get_field(usage, "cost") else {
+        return .None
+    }
+
+    let prompt_details_present = false
+    let cached: u64 = 0
+    let cached_present = false
+    if has_field(usage, "prompt_tokens_details") {
+        let dv = get_field(usage, "prompt_tokens_details")?
+        if !dv.is_null() {
+            let d = obj_of(dv)?
+            if !unique_known(d, ["cached_tokens"]) {
+                return .None
+            }
+            prompt_details_present = true
+            if has_field(d, "cached_tokens") {
+                let cv = get_field(d, "cached_tokens")?
+                if !cv.is_null() {
+                    cached = cv.as_u64()?
+                    cached_present = true
+                }
+            }
+        }
+    }
+    let completion_details_present = false
+    let reasoning: u64 = 0
+    let reasoning_present = false
+    if has_field(usage, "completion_tokens_details") {
+        let dv = get_field(usage, "completion_tokens_details")?
+        if !dv.is_null() {
+            let d = obj_of(dv)?
+            if !unique_known(d, ["reasoning_tokens"]) {
+                return .None
+            }
+            completion_details_present = true
+            if has_field(d, "reasoning_tokens") {
+                let rv = get_field(d, "reasoning_tokens")?
+                if !rv.is_null() {
+                    reasoning = rv.as_u64()?
+                    reasoning_present = true
+                }
+            }
+        }
+    }
+
+    let .Some(cost_bytes) = price_bytes_at(bytes, ["usage", "cost"]) else {
+        return .None
+    }
+    if !policy.explicit_zero(cost_bytes) {
+        return .None
+    }
+
+    let cost_details_pairs: Option<Vec<(str, std.json.Value)>> = .None
+    if has_field(usage, "cost_details") {
+        let dv = get_field(usage, "cost_details")?
+        if dv.is_null() {
+            return .None
+        }
+        let .Some(c) = cursor_at_path(bytes, ["usage", "cost_details"]) else {
+            return .None
+        }
+        let raw = try {
+            c.raw()?
+        } catch {
+            std.json.Bad { .. } => return .None,
+        }
+        let entries = charges_from_bytes(raw, true)?
+        cost_details_pairs = .Some(entries)
+    }
+
+    let top_cost: Option<std.json.Value> = .None
+    if has_field(o, "cost") {
+        let cv = get_field(o, "cost")?
+        let .Some(raw_cost) = price_bytes_at(bytes, ["cost"]) else {
+            return .None
+        }
+        if !policy.explicit_zero(raw_cost) {
+            return .None
+        }
+        top_cost = .Some(cv)
+    }
+
+    let balanced = policy.balanced(prompt, completion, total, max_tokens, cached, reasoning)
+    let complete = finish_reason == "stop" && role == "assistant" && content.trim().len() > 0
+    let model_ok = response_model == model
+    if !policy.release(cost_bytes, model_ok, byok, complete, balanced) {
+        return .None
+    }
+
+    let uo = std.json.object()
+    uo.push("prompt_tokens", vu64(prompt))
+    uo.push("completion_tokens", vu64(completion))
+    uo.push("total_tokens", vu64(total))
+    if prompt_details_present {
+        let d = std.json.object()
+        if cached_present {
+            d.push("cached_tokens", vu64(cached))
+        }
+        uo.push("prompt_tokens_details", vobj(move d))
+    }
+    if completion_details_present {
+        let d = std.json.object()
+        if reasoning_present {
+            d.push("reasoning_tokens", vu64(reasoning))
+        }
+        uo.push("completion_tokens_details", vobj(move d))
+    }
+    uo.push("cost", cost_val)
+    uo.push("is_byok", vb(byok))
+    if cost_details_pairs is .Some(pairs) {
+        uo.push("cost_details", pairs_object(pairs))
+    }
+
+    let msg = std.json.object()
+    msg.push("role", vstr(role))
+    msg.push("content", vstr(content))
+    let choice_out = std.json.object()
+    choice_out.push("index", vu64(0))
+    choice_out.push("message", vobj(move msg))
+    choice_out.push("finish_reason", vstr("stop"))
+    let body = std.json.object()
+    body.push("object", vstr("chat.completion"))
+    body.push("model", vstr(response_model))
+    body.push("choices", array_of([vobj(move choice_out)]))
+    body.push("usage", vobj(move uo))
+    if top_cost is .Some(c) {
+        body.push("cost", c)
+    }
+
+    let evidence: Option<Evidence> = .None
+    if cost_bytes.len() <= 60 {
+        let cost_str = try {
+            std.bytes.to_str(cost_bytes)?
+        } catch {
+            std.Malformed { .. } => "0",
+        }
+        evidence = .Some(Evidence {
+            model_ok,
+            byok,
+            complete,
+            balanced,
+            cost: cost_str,
+            prompt,
+            completion,
+            total,
+            max_tokens,
+            cached,
+            reasoning,
+        })
+    }
+
+    .Some(VerifiedAnswer { body: vobj(move body), evidence })
+}

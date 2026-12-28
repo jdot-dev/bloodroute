@@ -1,0 +1,268 @@
+//! Unix permission checks and raw descriptor helpers shared by the ledger,
+//! leases, route state and lease-sensitive private files.
+namespace rr.fsx
+
+pub fn lstat_of(path: str) -> Option<std.sys.CStat> needs { std.os.Libc } {
+    try {
+        .Some(std.os.lstat(path)?)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+}
+
+pub fn is_regular(st: std.sys.CStat) -> bool {
+    (std.sys.stat_mode(st) & 0o170000) == 0o100000
+}
+
+pub fn is_dir(st: std.sys.CStat) -> bool {
+    (std.sys.stat_mode(st) & 0o170000) == 0o040000
+}
+
+pub fn mode_perm(st: std.sys.CStat) -> u16 {
+    std.sys.stat_mode(st) & 0o7777
+}
+
+pub fn raw_fstat(raw: i32) -> Option<std.sys.CStat> needs { std.os.Libc } {
+    let f = std.os.from_raw(raw)
+    let st = try {
+        f.fstat()?
+    } catch {
+        std.os.Errno { .. } => {
+            let _ = std.os.into_raw(move f)
+            return std.Option<std.sys.CStat>.None
+        },
+    }
+    let _ = std.os.into_raw(move f)
+    std.Option<std.sys.CStat>.Some(st)
+}
+
+pub fn raw_close(raw: i32) needs { std.sys.Fs } {
+    let f = std.os.from_raw(raw)
+    std.sys.Fs.close_quiet(move f)
+}
+
+pub fn close_raw(raw: i32) needs { std.sys.Fs } {
+    raw_close(raw)
+}
+
+pub fn raw_read_some(raw: i32, mut into: std.bytes.Bytes, max: u64) -> Option<u64> needs { std.sys.Fs } {
+    let f = std.os.from_raw(raw)
+    let got = try {
+        std.sys.Fs.read_some(f, mut into)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = std.os.into_raw(move f)
+            return std.Option<u64>.None
+        },
+    }
+    let _ = std.os.into_raw(move f)
+    let _ = max
+    std.Option<u64>.Some(got)
+}
+
+pub fn raw_write_at(raw: i32, at: u64, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let f = std.os.from_raw(raw)
+    let ok = try {
+        std.sys.Fs.write_at(f, at, bytes)? == bytes.len()
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+pub fn raw_write_all(raw: i32, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let f = std.os.from_raw(raw)
+    let ok = try {
+        std.sys.Fs.write_all(f, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+pub fn raw_sync(raw: i32) -> bool needs { std.sys.Fs } {
+    let f = std.os.from_raw(raw)
+    let ok = try {
+        std.sys.Fs.sync(f, std.os.SyncMode.Stable)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+pub fn raw_size(raw: i32) -> Option<u64> needs { std.sys.Fs } {
+    let f = std.os.from_raw(raw)
+    let got = try {
+        std.sys.Fs.size(f)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = std.os.into_raw(move f)
+            return std.Option<u64>.None
+        },
+    }
+    let _ = std.os.into_raw(move f)
+    std.Option<u64>.Some(got)
+}
+
+pub fn raw_read_exact(raw: i32, len: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let f = std.os.from_raw(raw)
+    let got = try {
+        std.sys.Fs.read_exact_at(f, 0, len)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = std.os.into_raw(move f)
+            return std.Option<Vec<u8>>.None
+        },
+    }
+    let _ = std.os.into_raw(move f)
+    std.Option<Vec<u8>>.Some(got)
+}
+
+pub fn sync_dir(parent: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn open_raw(path: str, create: bool) -> Option<i32> needs { std.sys.Fs } {
+    let how = if create { std.sys.OpenHow.ReadWriteCreateNew } else { std.sys.OpenHow.ReadWrite }
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, 0o600)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    std.Option<i32>.Some(std.os.into_raw(move fd))
+}
+
+pub fn lock_exclusive(raw: i32) -> bool needs { std.os.Libc } {
+    let f = std.os.from_raw(raw)
+    let ok = try {
+        std.os.flock(f, std.os.FlockMode.ExclusiveNonBlocking)?
+        true
+    } catch {
+        _ => false,
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+pub fn unlock(raw: i32) -> bool needs { std.os.Libc } {
+    let f = std.os.from_raw(raw)
+    let ok = try {
+        std.os.flock(f, std.os.FlockMode.Unlock)?
+        true
+    } catch {
+        _ => false,
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+/// Parent must be an absolute, canonical directory with mode 0700.
+pub fn private_dir(path: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    if !std.path.is_abs(path) {
+        return .None
+    }
+    let parent = try {
+        std.path.parent(path)?
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    let _leaf = try {
+        std.path.file_name(path)?
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    let .Some(dir_stat) = lstat_of(parent) else {
+        return .None
+    }
+    if !is_dir(dir_stat) || mode_perm(dir_stat) != 0o700 {
+        return .None
+    }
+    let canonical = try {
+        std.sys.Fs.resolve(parent)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if canonical != parent {
+        return .None
+    }
+    .Some(parent)
+}
+
+fn dev_ino_equal(entry: std.sys.CStat, held: std.sys.CStat) -> bool {
+    std.sys.stat_dev(entry) == std.sys.stat_dev(held)
+        && std.sys.stat_ino(entry) == std.sys.stat_ino(held)
+}
+
+/// The file at `path` must be a regular 0600 file with one link, owned by
+/// the directory's owner, and match the open descriptor when given.
+pub fn check_file(path: str, fd_raw: Option<i32>) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let .Some(parent) = private_dir(path) else {
+        return false
+    }
+    let .Some(dir_stat) = lstat_of(parent) else { return false }
+    let .Some(entry) = lstat_of(path) else { return false }
+    if !is_regular(entry)
+        || mode_perm(entry) != 0o600
+        || std.sys.stat_nlink(entry) != 1
+        || std.sys.stat_uid(entry) != std.sys.stat_uid(dir_stat)
+    {
+        return false
+    }
+    if fd_raw is .Some(raw) {
+        let .Some(held) = raw_fstat(raw) else { return false }
+        if !dev_ino_equal(entry, held) {
+            return false
+        }
+    }
+    true
+}
+
+/// Read an operator-owned private file under the same rules as a ledger.
+pub fn read_private(path: str, max: u64) -> Option<Vec<u8>> needs { std.sys.Fs, std.os.Libc } {
+    if !check_file(path, .None) {
+        return .None
+    }
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let raw = std.os.into_raw(move fd)
+    if !check_file(path, .Some(raw)) {
+        close_raw(raw)
+        return .None
+    }
+    let acc = std.bytes.Bytes.new()
+    loop {
+        if acc.len() > max {
+            close_raw(raw)
+            return .None
+        }
+        let .Some(got) = raw_read_some(raw, mut acc, 65536) else {
+            close_raw(raw)
+            return .None
+        }
+        if got == 0 {
+            break
+        }
+    }
+    if !check_file(path, .Some(raw)) {
+        close_raw(raw)
+        return .None
+    }
+    close_raw(raw)
+    if acc.len() == 0 || acc.len() > max {
+        return .None
+    }
+    .Some(acc.into_vec())
+}

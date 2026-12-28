@@ -1,0 +1,579 @@
+//! One durable account record across all model aliases. A pending attempt
+//! survives cancellation, midnight, process death and changes to the manifest.
+namespace rr.routes_state
+
+pub const INVALID: str = "route state unavailable or changed, check permissions, lock and pending attempts"
+const LIMIT: u64 = 4 * 1024 * 1024
+
+pub struct Usage {
+    pub day: u64
+    pub used: u32
+    pub recent: Vec<u64>
+    pub last: u64
+    pub pending: Option<u64>
+    pub cooldown_until: u64
+    pub last_outcome: str
+    pub latency_ms: u64
+    pub completed: u64
+    pub usage_reports: u64
+    pub prompt_tokens: u64
+    pub completion_tokens: u64
+}
+
+pub fn empty_usage() -> Usage {
+    Usage {
+        day: 0,
+        used: 0,
+        recent: [],
+        last: 0,
+        pending: .None,
+        cooldown_until: 0,
+        last_outcome: "",
+        latency_ms: 0,
+        completed: 0,
+        usage_reports: 0,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+    }
+}
+
+pub fn clone_usage(u: Usage) -> Usage {
+    Usage {
+        day: u.day,
+        used: u.used,
+        recent: u.recent.clone(),
+        last: u.last,
+        pending: if u.pending is .Some(p) { .Some(p) } else { .None },
+        cooldown_until: u.cooldown_until,
+        last_outcome: u.last_outcome.clone(),
+        latency_ms: u.latency_ms,
+        completed: u.completed,
+        usage_reports: u.usage_reports,
+        prompt_tokens: u.prompt_tokens,
+        completion_tokens: u.completion_tokens,
+    }
+}
+
+pub struct Snapshot {
+    pub sequence: u64
+    pub updated: u64
+    pub accounts: Map<str, Usage>
+}
+
+pub fn empty_snapshot() -> Snapshot {
+    Snapshot { sequence: 0, updated: 0, accounts: Map.new() }
+}
+
+pub fn now() -> u64 needs { std.sys.Clock } fails { rr.Err } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 {
+        fail rr.Err { msg: INVALID }
+    }
+    let secs = ns.to_u64() / 1_000_000_000
+    secs
+}
+
+// --- Usage semantics --------------------------------------------------------
+
+fn sat_usub(a: u32, b: u32) -> u32 {
+    if a > b { a - b } else { 0 }
+}
+
+pub fn remaining(u: Usage, daily: u32, rpm: u32, at: u64) -> (u32, u32) {
+    let used_today = if u.day == at / 86400 { u.used } else { 0 }
+    let recent: u64 = 0
+    for t in u.recent {
+        let age = if at > t { at - t } else { 0 }
+        if age < 60 {
+            recent += 1
+        }
+    }
+    let minute = if recent > rpm.to_u64() { 0 } else { (rpm.to_u64() - recent).to_u32() }
+    (sat_usub(daily, used_today), minute)
+}
+
+pub fn blocked(u: Usage, a: rr.routes_config.Account, at: u64, live: bool) -> Option<str> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let (daily, minute) = remaining(u, a.daily, a.rpm, at)
+    if u.pending is .Some(_) {
+        if live {
+            return .Some("busy".clone())
+        }
+        return .Some("review".clone())
+    }
+    if a.key_env is .Some(_) && a.key is .None {
+        return .Some("missing_key".clone())
+    }
+    if a.lease is .Some(_) {
+        if !grant_active(a) {
+            return .Some("lease_closed".clone())
+        }
+    }
+    if u.cooldown_until > at {
+        return .Some("cooldown".clone())
+    }
+    if daily == 0 {
+        return .Some("daily_limit".clone())
+    }
+    if minute == 0 {
+        return .Some("minute_limit".clone())
+    }
+    .None
+}
+
+pub fn grant_active(a: rr.routes_config.Account) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    if a.grant is .Some(g) {
+        rr.lease.evidence(g, false) is .Some(_)
+    } else {
+        false
+    }
+}
+
+// --- Encoding ---------------------------------------------------------------
+
+fn usage_value(u: Usage) -> std.json.Value {
+    let o = std.json.object()
+    o.push("day", rr.wire.vu64(u.day))
+    o.push("used", rr.wire.vu64(u.used.to_u64()))
+    o.push("recent", rr.wire.array_of(u.recent.map { t => rr.wire.vu64(t) }))
+    o.push("last", rr.wire.vu64(u.last))
+    if u.pending is .Some(p) {
+        o.push("pending", rr.wire.vu64(p))
+    } else {
+        o.push("pending", rr.wire.vnull())
+    }
+    o.push("cooldown_until", rr.wire.vu64(u.cooldown_until))
+    o.push("last_outcome", rr.wire.vstr(u.last_outcome))
+    o.push("latency_ms", rr.wire.vu64(u.latency_ms))
+    o.push("completed", rr.wire.vu64(u.completed))
+    o.push("usage_reports", rr.wire.vu64(u.usage_reports))
+    o.push("prompt_tokens", rr.wire.vu64(u.prompt_tokens))
+    o.push("completion_tokens", rr.wire.vu64(u.completion_tokens))
+    rr.wire.vobj(move o)
+}
+
+pub fn encode(s: Snapshot) -> Vec<u8> {
+    // BTreeMap order: sort account keys bytewise.
+    let keys: Vec<str> = []
+    for k in s.accounts.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort_by { a, b => std.text.cmp(a, b) }
+    let accs = std.json.object()
+    for k in keys {
+        if s.accounts.lookup(k) is .Some(u) {
+            accs.push(k, usage_value(u.clone()))
+        }
+    }
+    let root = std.json.object()
+    root.push("sequence", rr.wire.vu64(s.sequence))
+    root.push("updated", rr.wire.vu64(s.updated))
+    root.push("accounts", std.json.ObjectBuilder.finish(move accs))
+    let body = std.json.ObjectBuilder.finish(move root).encode()
+    let body_b: [u8] = body
+    let digest = std.bytes.of_str(body)
+    let hash = rr.hex_lower(std.crypto.sha256(digest))
+    let out = std.bytes.Bytes.new()
+    out.push_str("RR1 $hash\n")
+    out.push_bytes(body_b)
+    out.into_vec()
+}
+
+// --- Decoding ---------------------------------------------------------------
+
+fn opt_u64_or_null(v: std.json.Value) -> Option<Option<u64>> {
+    if v.is_null() {
+        return .Some(.None)
+    }
+    .Some(.Some(v.as_u64()?))
+}
+
+fn parse_usage(v: std.json.Value) -> Option<Usage> {
+    let o = rr.wire.obj_of(v)?
+    if !rr.wire.strict_shape(
+        o,
+        [
+            "day",
+            "used",
+            "recent",
+            "last",
+            "pending",
+            "cooldown_until",
+            "last_outcome",
+            "latency_ms",
+            "completed",
+            "usage_reports",
+            "prompt_tokens",
+            "completion_tokens",
+        ],
+        [
+            "day",
+            "used",
+            "recent",
+            "last",
+            "pending",
+            "cooldown_until",
+            "last_outcome",
+            "latency_ms",
+            "completed",
+            "usage_reports",
+            "prompt_tokens",
+            "completion_tokens",
+        ],
+    ) {
+        return .None
+    }
+    let day = rr.wire.get_field(o.clone(), "day")?.as_u64()?
+    let used64 = rr.wire.get_field(o.clone(), "used")?.as_u64()?
+    if used64 > std.u32.MAX { return .None }
+    let used = used64.to_u32()
+    let recent_vals = rr.wire.arr_of(rr.wire.get_field(o.clone(), "recent")?)?
+    let recent: Vec<u64> = []
+    for rv in recent_vals {
+        recent.push(rv.as_u64()?)
+    }
+    let last = rr.wire.get_field(o.clone(), "last")?.as_u64()?
+    let pending = opt_u64_or_null(rr.wire.get_field(o.clone(), "pending")?)?
+    let cooldown_until = rr.wire.get_field(o.clone(), "cooldown_until")?.as_u64()?
+    let last_outcome = rr.wire.get_field(o.clone(), "last_outcome")?.as_str()?
+    let latency_ms = rr.wire.get_field(o.clone(), "latency_ms")?.as_u64()?
+    let completed = rr.wire.get_field(o.clone(), "completed")?.as_u64()?
+    let usage_reports = rr.wire.get_field(o.clone(), "usage_reports")?.as_u64()?
+    let prompt_tokens = rr.wire.get_field(o.clone(), "prompt_tokens")?.as_u64()?
+    let completion_tokens = rr.wire.get_field(o, "completion_tokens")?.as_u64()?
+    .Some(Usage {
+        day,
+        used,
+        recent,
+        last,
+        pending,
+        cooldown_until,
+        last_outcome,
+        latency_ms,
+        completed,
+        usage_reports,
+        prompt_tokens,
+        completion_tokens,
+    })
+}
+
+pub fn parse_snapshot(body: [u8]) -> Option<Snapshot> {
+    let root = rr.wire.parse_value(body)?
+    let o = rr.wire.obj_of(root)?
+    if !rr.wire.strict_shape(o, ["sequence", "updated", "accounts"], ["sequence", "updated", "accounts"]) {
+        return .None
+    }
+    let sequence = rr.wire.get_field(o.clone(), "sequence")?.as_u64()?
+    let updated = rr.wire.get_field(o.clone(), "updated")?.as_u64()?
+    let accs_val = rr.wire.get_field(o, "accounts")?
+    let ao = rr.wire.obj_of(accs_val)?
+    // Reject duplicate account IDs.
+    for i in 0..ao.keys.len() {
+        for j in 0..i {
+            if ao.keys[j] == ao.keys[i] {
+                return .None
+            }
+        }
+    }
+    let accounts: Map<str, Usage> = Map.new()
+    for i in 0..ao.keys.len() {
+        let u = parse_usage(ao.values[i].clone())?
+        accounts.insert(ao.keys[i].clone(), u)
+    }
+    .Some(Snapshot { sequence, updated, accounts })
+}
+
+pub fn read(path: str) -> Snapshot needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { rr.Err } {
+    let .Some(bytes) = rr.fsx.read_private(path, LIMIT) else {
+        fail rr.Err { msg: INVALID }
+    }
+    if bytes.len() < 69 {
+        fail rr.Err { msg: INVALID }
+    }
+    let body = bytes[69..]
+    let .Some(data) = parse_snapshot(body) else {
+        fail rr.Err { msg: INVALID }
+    }
+    if !std.bytes.eq(encode(data), bytes) {
+        fail rr.Err { msg: INVALID }
+    }
+    if data.updated > now()? {
+        fail rr.Err { msg: INVALID }
+    }
+    data
+}
+
+// --- Durable Store ----------------------------------------------------------
+
+pub struct Store {
+    pub path: str
+    pub lock_fd: i32
+    pub data: Snapshot
+    pub image: Vec<u8>
+    pub failed: bool
+    pub live_ids: Vec<u64>
+}
+
+pub struct Permit {
+    pub account: str
+    pub id: u64
+}
+
+pub enum Outcome {
+    Done { ms: u64, tokens: Option<(u64, u64)> }
+    Refused { reason: str, delay: u64 }
+    Reviewed
+}
+
+pub fn init(path: str) needs { std.sys.Fs, std.os.Libc, std.sys.Random } fails { rr.Err } {
+    let bytes = encode(empty_snapshot())
+    let .Some(fd) = write_store_file(path, bytes, true) else {
+        fail rr.Err { msg: "cannot create private route state, existing files are never reset" }
+    }
+    rr.fsx.close_raw(fd)
+}
+
+pub fn close_store(move st: Store) needs { std.sys.Fs } {
+    rr.fsx.close_raw(st.lock_fd)
+}
+
+pub fn open(path: str) -> Store needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { rr.Err } {
+    if !rr.fsx.check_file(path, .None) {
+        fail rr.Err { msg: INVALID }
+    }
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+    } catch {
+        std.sys.IoError { .. } => fail rr.Err { msg: INVALID },
+    }
+    let raw = std.os.into_raw(move fd)
+    if !rr.fsx.lock_exclusive(raw) {
+        rr.fsx.close_raw(raw)
+        fail rr.Err { msg: INVALID }
+    }
+    let data = read(path)?
+    if !rr.fsx.check_file(path, .Some(raw)) {
+        rr.fsx.close_raw(raw)
+        fail rr.Err { msg: INVALID }
+    }
+    let image = encode(data)
+    Store { path: path.clone(), lock_fd: raw, data, image, failed: false, live_ids: [] }
+}
+
+fn temp_path_for(dir: str) -> str needs { std.sys.Random } fails { rr.Err } {
+    let r = rr.random_epoch()?
+    "$dir/.rr-state-$r.tmp"
+}
+
+/// Writes a fresh locked file and publishes it atomically. Returns the locked fd.
+fn write_store_file(path: str, bytes: Vec<u8>, create: bool) -> Option<i32> needs { std.sys.Fs, std.os.Libc, std.sys.Random } {
+    let .Some(dir) = rr.fsx.private_dir(path) else {
+        return .None
+    }
+    let temp = try {
+        temp_path_for(dir)?
+    } catch {
+        rr.Err { .. } => return .None,
+    }
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), std.sys.OpenHow.ReadWriteCreateNew, 0o600)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let raw = std.os.into_raw(move fd)
+    if !rr.fsx.lock_exclusive(raw) {
+        rr.fsx.close_raw(raw)
+        remove_quiet(temp)
+        return .None
+    }
+    if !rr.fsx.raw_write_all(raw, bytes) || !rr.fsx.raw_sync(raw) {
+        rr.fsx.close_raw(raw)
+        remove_quiet(temp)
+        return .None
+    }
+    let published = try {
+        if create {
+            std.sys.Fs.link_os(std.path.OsPath.from_str(temp), std.path.OsPath.from_str(path))?
+            std.sys.Fs.remove_os(std.path.OsPath.from_str(temp))?
+        } else {
+            std.sys.Fs.rename_os(std.path.OsPath.from_str(temp), std.path.OsPath.from_str(path))?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !published {
+        rr.fsx.close_raw(raw)
+        remove_quiet(temp)
+        return .None
+    }
+    if !rr.fsx.check_file(path, .Some(raw)) || !rr.fsx.sync_dir(dir) {
+        rr.fsx.close_raw(raw)
+        return .None
+    }
+    .Some(raw)
+}
+
+fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn save(mut st: Store, at: u64) needs { std.sys.Fs, std.os.Libc, std.sys.Random } fails { rr.Err } {
+    if st.failed || at < st.data.updated {
+        fail rr.Err { msg: INVALID }
+    }
+    st.failed = true
+    if !rr.fsx.check_file(st.path, .Some(st.lock_fd)) {
+        fail rr.Err { msg: INVALID }
+    }
+    let .Some(current) = rr.fsx.read_private(st.path, LIMIT) else {
+        fail rr.Err { msg: INVALID }
+    }
+    if !std.bytes.eq(current, st.image) {
+        fail rr.Err { msg: INVALID }
+    }
+    st.data.updated = at
+    st.image = encode(st.data)
+    let .Some(new_lock) = write_store_file(st.path, st.image.clone(), false) else {
+        fail rr.Err { msg: INVALID }
+    }
+    rr.fsx.close_raw(st.lock_fd)
+    st.lock_fd = new_lock
+    st.failed = false
+}
+
+pub fn usage_copy(st: Store, account: str) -> Usage {
+    if st.data.accounts.lookup(account) is .Some(u) {
+        clone_usage(u)
+    } else {
+        empty_usage()
+    }
+}
+
+fn live_contains(st: Store, id: u64) -> bool {
+    for x in st.live_ids {
+        if x == id {
+            return true
+        }
+    }
+    false
+}
+
+fn live_remove(mut st: Store, id: u64) {
+    let kept: Vec<u64> = []
+    for x in st.live_ids {
+        if x != id {
+            kept.push(x)
+        }
+    }
+    st.live_ids = kept
+}
+
+pub fn reserve(mut st: Store, a: rr.routes_config.Account, at: u64, checker: Option<rr.checker.Checker>) -> Permit needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Random } fails { rr.Err } {
+    let u = usage_copy(st, a.id)
+    let live = if u.pending is .Some(id) { live_contains(st, id) } else { false }
+    if blocked(u, a, at, live) is .Some(_) || st.failed || at < st.data.updated {
+        fail rr.Err { msg: INVALID }
+    }
+    let (daily, minute) = remaining(u, a.daily, a.rpm, at)
+    let allocation = policy.allocate(daily, 1)
+    let window_n = policy.horizon(daily, minute)
+    if !allocation.0 || window_n == 0 {
+        fail rr.Err { msg: INVALID }
+    }
+    if checker is .Some(c) {
+        let checks: Vec<rr.checker.Decision> = []
+        checks.push(rr.checker.allocation(daily, 1, allocation))
+        checks.push(rr.checker.window(daily, minute, window_n))
+        if a.grant is .Some(g) {
+            let .Some(ev) = rr.lease.evidence(g, false) else {
+                fail rr.Err { msg: INVALID }
+            }
+            checks.push(rr.checker.grant(ev.now, ev.expires_at, ev.unchanged, true))
+        }
+        if !rr.checker.verify(c, checks) {
+            fail rr.Err { msg: "Rattle vetoed the account allocation" }
+        }
+    }
+    if a.grant is .Some(_) && !grant_active(a) {
+        fail rr.Err { msg: INVALID }
+    }
+    if st.data.sequence == std.u64.MAX {
+        fail rr.Err { msg: INVALID }
+    }
+    let id = st.data.sequence + 1
+    st.data.sequence = id
+    let mut_u = usage_copy(st, a.id)
+    mut_u.day = at / 86400
+    mut_u.used = a.daily - allocation.1
+    let kept: Vec<u64> = []
+    for t in mut_u.recent {
+        let age = if at > t { at - t } else { 0 }
+        if age < 60 {
+            kept.push(t)
+        }
+    }
+    mut_u.recent = kept
+    mut_u.recent.push(at)
+    mut_u.last = id
+    mut_u.pending = .Some(id)
+    st.data.accounts.insert(a.id.clone(), mut_u)
+    save(mut st, at)?
+    st.live_ids.push(id)
+    Permit { account: a.id.clone(), id }
+}
+
+pub fn finish(mut st: Store, account: str, id: u64, outcome: Outcome) needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { rr.Err } {
+    let at = now()?
+    let .Some(existing) = st.data.accounts.lookup(account) else {
+        fail rr.Err { msg: INVALID }
+    }
+    let mut_u = clone_usage(existing)
+    let correct = match mut_u.pending {
+        .Some(pending_id) => pending_id == id,
+        .None => false,
+    }
+    if !correct || at < st.data.updated {
+        fail rr.Err { msg: INVALID }
+    }
+    match outcome {
+        .Done { ms, tokens } => {
+            let step = if ms < 1 { 1 } else { ms }
+            mut_u.latency_ms = if mut_u.latency_ms == 0 {
+                step
+            } else {
+                sat_u64_mul3(mut_u.latency_ms.saturating_add(step)) / 4
+            }
+            mut_u.completed = sat_u64_add(mut_u.completed, 1)
+            if tokens is .Some(t) {
+                mut_u.usage_reports = sat_u64_add(mut_u.usage_reports, 1)
+                mut_u.prompt_tokens = sat_u64_add(mut_u.prompt_tokens, t.0)
+                mut_u.completion_tokens = sat_u64_add(mut_u.completion_tokens, t.1)
+            }
+            mut_u.last_outcome = "completed".clone()
+        },
+        .Refused { reason, delay } => {
+            mut_u.cooldown_until = sat_u64_add(at, delay)
+            mut_u.last_outcome = reason.clone()
+        },
+        .Reviewed => {
+            mut_u.last_outcome = "reviewed".clone()
+        },
+    }
+    mut_u.pending = .None
+    st.data.accounts.insert(account.clone(), mut_u)
+    live_remove(mut st, id)
+    save(mut st, at)?
+}
+
+fn sat_u64_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+fn sat_u64_mul3(a: u64) -> u64 {
+    if a > std.u64.MAX / 3 { std.u64.MAX } else { a * 3 }
+}

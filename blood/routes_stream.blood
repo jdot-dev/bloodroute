@@ -1,0 +1,378 @@
+//! Incremental, bounded OpenAI-style SSE. Withhold [DONE] until the account
+//! update is durable. Losing the reader before completion leaves a pending debit.
+namespace rr.routes_stream
+
+pub struct ReaderState {
+    pub permit_id: u64
+    pub created: u64
+    pub relay: bool
+    pub expected_model: Option<str>
+    pub model: Option<str>
+    pub allowed: Vec<str>
+    pub names: Map<u64, str>
+    pub call_ids: Map<u64, str>
+    pub sent_text: bool
+    pub finished: bool
+    pub usage: std.json.Value
+}
+
+pub enum Step {
+    Emit { event: std.json.Value }
+    Done
+    Broken
+}
+
+pub fn new_state(
+    permit_id: u64,
+    created: u64,
+    relay: bool,
+    expected_model: Option<str>,
+    allowed: Vec<str>,
+) -> ReaderState {
+    ReaderState {
+        permit_id,
+        created,
+        relay,
+        expected_model: if expected_model is .Some(x) { .Some(x.clone()) } else { .None },
+        model: .None,
+        allowed: allowed.clone(),
+        names: Map.new(),
+        call_ids: Map.new(),
+        sent_text: false,
+        finished: false,
+        usage: .Null,
+    }
+}
+
+pub fn fresh_usage() -> std.json.Value {
+    .Null
+}
+
+pub fn finish_tokens(st: ReaderState) -> Option<(u64, u64)> {
+    let .Some(o) = rr.wire.obj_of(st.usage.clone()) else {
+        return .None
+    }
+    let .Some(p) = rr.wire.get_field(o.clone(), "prompt_tokens") else {
+        return .None
+    }
+    let .Some(c) = rr.wire.get_field(o, "completion_tokens") else {
+        return .None
+    }
+    let .Some(pn) = p.as_u64() else {
+        return .None
+    }
+    let .Some(cn) = c.as_u64() else {
+        return .None
+    }
+    .Some((pn, cn))
+}
+
+pub fn relay_keepalive(data: str) -> bool {
+    if !data.starts_with("{") || data.len() > 256 || !data.contains("chatcmpl-keepalive") {
+        return false
+    }
+    let .Some(v) = rr.wire.parse_value(std.bytes.of_str(data)) else {
+        return false
+    }
+    let .Some(o) = rr.wire.obj_of(v) else {
+        return false
+    }
+    if !rr.wire.strict_shape(o, ["id", "object", "created", "model", "choices"], ["id", "object", "created", "model", "choices"]) {
+        return false
+    }
+    let id_ok = if rr.wire.get_field(o.clone(), "id") is .Some(x) { x.as_str() is .Some(s) && s == "chatcmpl-keepalive" } else { false }
+    let obj_ok = if rr.wire.get_field(o.clone(), "object") is .Some(x) { x.as_str() is .Some(s) && s == "chat.completion.chunk" } else { false }
+    let model_ok = if rr.wire.get_field(o.clone(), "model") is .Some(x) { x.as_str() is .Some(s) && s == "keepalive" } else { false }
+    let created_ok = if rr.wire.get_field(o.clone(), "created") is .Some(x) { x.as_u64() is .Some(_) } else { false }
+    let choices_ok = if rr.wire.get_field(o, "choices") is .Some(x) {
+        if x.is_array() {
+            let .Some(items) = rr.wire.arr_of(x) else { return false }
+            items.len() == 0
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    id_ok && obj_ok && model_ok && created_ok && choices_ok
+}
+
+fn call_ids_contains(st: ReaderState, id: str) -> bool {
+    for k in st.call_ids.keys_view() {
+        if st.call_ids.lookup(k.clone()) is .Some(v) && v == id {
+            return true
+        }
+    }
+    false
+}
+
+fn clean_calls(mut st: ReaderState, calls_val: std.json.Value) -> Option<std.json.Value> {
+    if st.allowed.len() == 0 {
+        return .None
+    }
+    let .Some(calls) = rr.wire.arr_of(calls_val) else {
+        return .None
+    }
+    let out: Vec<std.json.Value> = []
+    for c in calls {
+        let .Some(co) = rr.wire.obj_of(c) else {
+            return .None
+        }
+        let .Some(idxv) = rr.wire.get_field(co.clone(), "index") else {
+            return .None
+        }
+        let .Some(index) = idxv.as_u64() else {
+            return .None
+        }
+        if index > 127 {
+            return .None
+        }
+        if rr.wire.has_field(co.clone(), "type") {
+            let .Some(tv) = rr.wire.get_field(co.clone(), "type") else {
+                return .None
+            }
+            if !tv.is_null() {
+                let .Some(ts) = tv.as_str() else {
+                    return .None
+                }
+                if ts != "function" {
+                    return .None
+                }
+            }
+        }
+        let clean = std.json.object()
+        clean.push("index", rr.wire.vu64(index))
+        let fn_obj = std.json.object()
+        if rr.wire.has_field(co.clone(), "id") {
+            let .Some(idv) = rr.wire.get_field(co.clone(), "id") else {
+                return .None
+            }
+            if idv.as_str() is .Some(id) {
+                if !rr.routes_chat.valid_call_id(id)
+                    || call_ids_contains(st, id)
+                    || st.call_ids.lookup(index) is .Some(_)
+                {
+                    return .None
+                }
+                clean.push("id", rr.wire.vstr(id))
+                clean.push("type", rr.wire.vstr("function"))
+                st.call_ids.insert(index, id)
+            }
+        }
+        // The entry exists even without a name chunk.
+        if st.names.lookup(index) is .None {
+            st.names.insert(index, "")
+        }
+        let fv = rr.wire.get_field(co.clone(), "function") ?? .Null
+        if rr.wire.obj_of(fv) is .Some(fo) {
+            if rr.wire.has_field(fo.clone(), "name") {
+                let .Some(nv) = rr.wire.get_field(fo.clone(), "name") else {
+                    return .None
+                }
+                if nv.as_str() is .Some(s) {
+                    let acc = if st.names.lookup(index) is .Some(cur) { cur.clone() } else { "".clone() }
+                    acc.push(s)
+                    let prefix_ok = false
+                    for t in st.allowed {
+                        if t.starts_with(acc) {
+                            prefix_ok = true
+                        }
+                    }
+                    if !prefix_ok {
+                        return .None
+                    }
+                    st.names.insert(index, acc)
+                    fn_obj.push("name", rr.wire.vstr(s))
+                }
+            }
+            if rr.wire.has_field(fo.clone(), "arguments") {
+                let .Some(av) = rr.wire.get_field(fo, "arguments") else {
+                    return .None
+                }
+                if av.as_str() is .Some(s) {
+                    fn_obj.push("arguments", rr.wire.vstr(s))
+                }
+            }
+        }
+        clean.push("function", rr.wire.vobj(move fn_obj))
+        out.push(rr.wire.vobj(move clean))
+    }
+    .Some(rr.wire.array_of(out))
+}
+
+fn names_all_allowed(st: ReaderState) -> bool {
+    for k in st.names.keys_view() {
+        if st.names.lookup(k.clone()) is .Some(n) {
+            if !rr.wire.in_list(st.allowed, n) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn make_event(st: ReaderState, model: str, usage_val: Option<std.json.Value>, delta: Option<std.json.Value>, reason: std.json.Value) -> std.json.Value {
+    let event = std.json.object()
+    event.push("object", rr.wire.vstr("chat.completion.chunk"))
+    event.push("model", rr.wire.vstr(model))
+    event.push("id", rr.wire.vstr("chatcmpl-rr-${st.permit_id}"))
+    event.push("created", rr.wire.vu64(st.created))
+    let choices: Vec<std.json.Value> = []
+    if delta is .Some(d) {
+        let choice = std.json.object()
+        choice.push("index", rr.wire.vu64(0))
+        choice.push("delta", d)
+        choice.push("finish_reason", reason)
+        choices.push(rr.wire.vobj(move choice))
+    }
+    event.push("choices", rr.wire.array_of(choices))
+    if usage_val is .Some(u) {
+        event.push("usage", u)
+    }
+    rr.wire.vobj(move event)
+}
+
+pub fn handle_data(mut st: ReaderState, data: str) -> Step {
+    if st.relay && relay_keepalive(data) {
+        return Step.Emit { event: .Null }
+    }
+    if data == "[DONE]" {
+        if st.finished {
+            return Step.Done
+        }
+        return Step.Broken
+    }
+    if !rr.routes_chat.model_matches(std.bytes.of_str(data), st.expected_model) {
+        return Step.Broken
+    }
+    let .Some(raw) = rr.wire.parse_value(std.bytes.of_str(data)) else {
+        return Step.Broken
+    }
+    let .Some(raw_o) = rr.wire.obj_of(raw.clone()) else {
+        return Step.Broken
+    }
+    if rr.wire.has_field(raw_o.clone(), "error") {
+        return Step.Broken
+    }
+    let .Some(mv) = rr.wire.get_field(raw_o.clone(), "model") else {
+        return Step.Broken
+    }
+    let .Some(model) = mv.as_str() else {
+        return Step.Broken
+    }
+    if !rr.valid_route_model(model) {
+        return Step.Broken
+    }
+    if st.model is .Some(prev) && prev != model {
+        return Step.Broken
+    }
+    if st.model is .None {
+        st.model = .Some(model.clone())
+    }
+    let usage_val: Option<std.json.Value> = .None
+    if rr.wire.has_field(raw_o.clone(), "usage") {
+        let .Some(uv) = rr.wire.get_field(raw_o.clone(), "usage") else {
+            return Step.Broken
+        }
+        if !uv.is_null() {
+            let .Some(u) = rr.routes_chat.usage_value(uv) else {
+                return Step.Broken
+            }
+            st.usage = u.clone()
+            usage_val = .Some(u)
+        }
+    }
+    let .Some(cv) = rr.wire.get_field(raw_o.clone(), "choices") else {
+        return Step.Broken
+    }
+    let .Some(choices) = rr.wire.arr_of(cv) else {
+        return Step.Broken
+    }
+    if choices.len() == 0 && usage_val is .Some(_) {
+        return Step.Emit { event: make_event(st, model, usage_val, .None, rr.wire.vnull()) }
+    }
+    if choices.len() != 1 {
+        return Step.Broken
+    }
+    let .Some(one) = rr.wire.obj_of(choices[0].clone()) else {
+        return Step.Broken
+    }
+    if st.finished || rr.wire.has_field(one.clone(), "error") {
+        return Step.Broken
+    }
+    if rr.wire.get_field(one.clone(), "index") is .Some(iv) {
+        if iv.as_u64() is .None || iv.as_u64() != .Some(0) {
+            return Step.Broken
+        }
+    } else {
+        return Step.Broken
+    }
+    let .Some(delta_v) = rr.wire.get_field(one.clone(), "delta") else {
+        return Step.Broken
+    }
+    if !delta_v.is_object() {
+        return Step.Broken
+    }
+    let .Some(delta) = rr.wire.obj_of(delta_v) else {
+        return Step.Broken
+    }
+    let out = std.json.object()
+    if rr.wire.has_field(delta.clone(), "role") {
+        let .Some(rv) = rr.wire.get_field(delta.clone(), "role") else {
+            return Step.Broken
+        }
+        if !rv.is_null() {
+            if rv.as_str() is .None || rv.as_str() != .Some("assistant") {
+                return Step.Broken
+            }
+            out.push("role", rr.wire.vstr("assistant"))
+        }
+    }
+    if rr.wire.has_field(delta.clone(), "content") {
+        let .Some(cntv) = rr.wire.get_field(delta.clone(), "content") else {
+            return Step.Broken
+        }
+        if cntv.as_str() is .Some(s) {
+            if s.len() > 0 {
+                st.sent_text = true
+            }
+            out.push("content", rr.wire.vstr(s))
+        }
+    }
+    if rr.wire.has_field(delta.clone(), "tool_calls") {
+        let .Some(tcv) = rr.wire.get_field(delta.clone(), "tool_calls") else {
+            return Step.Broken
+        }
+        if !tcv.is_null() {
+            let .Some(clean) = clean_calls(mut st, tcv) else {
+                return Step.Broken
+            }
+            out.push("tool_calls", clean)
+        }
+    }
+    let reason_val: std.json.Value = .Null
+    if rr.wire.has_field(one.clone(), "finish_reason") {
+        let .Some(rv) = rr.wire.get_field(one.clone(), "finish_reason") else {
+            return Step.Broken
+        }
+        if !rv.is_null() {
+            let .Some(reason) = rv.as_str() else {
+                return Step.Broken
+            }
+            if reason == "stop" || reason == "length" {
+                if !(st.sent_text && st.names.len() == 0) {
+                    return Step.Broken
+                }
+            } else if reason == "tool_calls" {
+                if st.names.len() == 0 || st.names.len() != st.call_ids.len() || !names_all_allowed(st) {
+                    return Step.Broken
+                }
+            } else {
+                return Step.Broken
+            }
+            st.finished = true
+            reason_val = rr.wire.vstr(reason)
+        }
+    }
+    Step.Emit { event: make_event(st, model, usage_val, .Some(rr.wire.vobj(move out)), reason_val) }
+}

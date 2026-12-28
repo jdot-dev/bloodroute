@@ -1,0 +1,298 @@
+//! Blood port of the gateway policy decisions in `src/policy.rs` and the five
+//! HK rules from `rattle/src/lib.rt`. Every Rattle ensures clause is a runtime
+//! `ensures` contract here and every boundary test runs as a Blood test.
+namespace policy
+
+// Journal bytes are ASCII D = 68 and Z = 90.
+
+priv fn conserves(before: u32, sent: bool, after: u32) -> bool {
+    after.to_u64() + (if sent { 1 } else { 0 }) == before.to_u64()
+}
+
+priv fn permit(opted_in: bool, marked: bool, tools: bool, private: bool) -> bool {
+    opted_in && !private && marked && !tools
+}
+
+priv fn eligible(cloud: bool, allowed: bool, healthy: bool, fits: bool, idle: bool) -> bool {
+    (!cloud || allowed) && healthy && fits && idle
+}
+
+// Reference fold of `replay`, matching Rattle's `specs.scan`.
+priv fn scan(limit: u32, pending: bool, events: [u8]) -> (bool, (u32, bool)) {
+    let n = limit
+    let open = pending
+    let gap = false
+    for event in events {
+        if event == '.' {
+            gap = true
+        } else if !gap && event == 'D' && !open && n > 0 {
+            n -= 1
+            open = true
+        } else if !gap && event == 'Z' && open {
+            open = false
+        } else {
+            return (false, (n, open))
+        }
+    }
+    (true, (n, open))
+}
+
+priv fn scan_ok(limit: u32, pending: bool, events: [u8], result: (bool, u32, bool)) -> bool {
+    let s = scan(limit, pending, events)
+    result.0 == s.0 && result.1 == s.1.0 && result.2 == s.1.1
+}
+
+priv fn balanced_holds(
+    prompt: u64,
+    completion: u64,
+    total: u64,
+    limit: u32,
+    cached: u64,
+    reasoning: u64,
+) -> bool {
+    prompt > 0
+        && completion > 0
+        && completion <= limit.to_u64()
+        && prompt <= total
+        && total - prompt == completion
+        && cached <= prompt
+        && reasoning <= completion
+}
+
+// The only admitted prices are ASCII 0 or 0. followed by at least one 0.
+priv fn zero_spelling(text: [u8]) -> bool {
+    if text.len() == 1 {
+        return text[0] == '0'
+    }
+    if text.len() < 3 {
+        return false
+    }
+    if text[0] != '0' || text[1] != '.' || text[2] != '0' {
+        return false
+    }
+    for i in 3..text.len() {
+        if text[i] != '0' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn reserve(
+    remaining: u32,
+    tokens: u32,
+    exact_route: bool,
+    zero_price: bool,
+    halted: bool,
+) -> (bool, u32)
+    ensures {r => !r.0 || (!halted && exact_route && zero_price && 0 < tokens && tokens <= 4096 && 0 < remaining) }
+    ensures {r => !(!halted && exact_route && zero_price && 0 < tokens && tokens <= 4096 && 0 < remaining) || r.0 }
+    ensures {r => !r.0 || r.1 + 1 == remaining }
+    ensures {r => r.0 || r.1 == remaining }
+    ensures {r => conserves(remaining, r.0, r.1) }
+{
+    if halted || !exact_route || !zero_price || tokens == 0 || tokens > 4096 || remaining == 0 {
+        (false, remaining)
+    } else {
+        (true, remaining - 1)
+    }
+}
+
+pub fn step(remaining: u32, pending: bool, event: u8) -> (bool, u32, bool)
+    ensures {r => !(event == 'D' && !pending && 0 < remaining) || (r.0 && r.1 + 1 == remaining && r.2) }
+    ensures {r => !(event == 'Z' && pending) || (r.0 && r.1 == remaining && !r.2) }
+    ensures {r => !r.0 || ((event == 'D' && !pending && 0 < remaining) || (event == 'Z' && pending)) }
+    ensures {r => r.0 || (r.1 == remaining && r.2 == pending) }
+    ensures {r => conserves(remaining, r.0 && event == 'D', r.1) }
+{
+    if event == 'D' && !pending && remaining > 0 {
+        (true, remaining - 1, true)
+    } else if event == 'Z' && pending {
+        (true, remaining, false)
+    } else {
+        (false, remaining, pending)
+    }
+}
+
+pub fn replay(limit: u32, events: [u8]) -> (bool, u32, bool)
+    ensures {r => scan_ok(limit, false, events, r) }
+{
+    let remaining = limit
+    let pending = false
+    let padding = false
+    for event in events {
+        if event == '.' {
+            padding = true
+        } else {
+            if padding {
+                return (false, remaining, pending)
+            }
+            let (valid, left, next) = step(remaining, pending, event)
+            if !valid {
+                return (false, remaining, pending)
+            }
+            remaining = left
+            pending = next
+        }
+    }
+    (true, remaining, pending)
+}
+
+pub fn explicit_zero(text: [u8]) -> bool
+    ensures {r => r == zero_spelling(text) }
+{
+    if text.len() == 1 {
+        return text[0] == '0'
+    }
+    if text.len() < 3 || text[0] != '0' || text[1] != '.' || text[2] != '0' {
+        return false
+    }
+    for i in 3..text.len() {
+        if text[i] != '0' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn itemized(null_subtotal: bool, prompt_zero: bool, completion_zero: bool) -> bool
+    ensures {r => !r || !null_subtotal || (prompt_zero && completion_zero) }
+    ensures {r => null_subtotal || r }
+    ensures {r => !(prompt_zero && completion_zero) || r }
+{
+    !null_subtotal || (prompt_zero && completion_zero)
+}
+
+pub fn balanced(
+    prompt: u64,
+    completion: u64,
+    total: u64,
+    limit: u32,
+    cached: u64,
+    reasoning: u64,
+) -> bool
+    ensures { r => r == balanced_holds(prompt, completion, total, limit, cached, reasoning) }
+{
+    balanced_holds(prompt, completion, total, limit, cached, reasoning)
+}
+
+pub fn release(cost: [u8], exact: bool, byok: bool, complete: bool, usage_ok: bool) -> bool
+    ensures {r => !r || (exact && !byok && complete && usage_ok && zero_spelling(cost)) }
+    ensures {r => !(exact && !byok && complete && usage_ok && zero_spelling(cost)) || r }
+{
+    exact && !byok && complete && usage_ok && explicit_zero(cost)
+}
+
+pub fn shareable(marked: bool, has_tools: bool) -> bool
+    ensures {r => !r || (marked && !has_tools) }
+    ensures {r => !(marked && !has_tools) || r }
+{
+    marked && !has_tools
+}
+
+pub fn cloud_allowed(opted_in: bool, marked: bool, has_tools: bool, private_path: bool) -> bool
+    ensures {r => r == permit(opted_in, marked, has_tools, private_path) }
+    ensures {r => !r || (opted_in && marked && !has_tools && !private_path) }
+    ensures {r => !(opted_in && marked && !has_tools && !private_path) || r }
+{
+    opted_in && !private_path && shareable(marked, has_tools)
+}
+
+/// Partition a pool once. No lane can borrow a neighbor's unused budget.
+pub fn allocate(unassigned: u32, requested: u32) -> (bool, u32)
+    ensures {r => !r.0 || (0 < requested && requested <= 256 && requested <= unassigned && r.1 + requested == unassigned) }
+    ensures {r => !(0 < requested && requested <= 256 && requested <= unassigned) || r.0 }
+    ensures {r => r.0 || r.1 == unassigned }
+{
+    if requested == 0 || requested > 256 || requested > unassigned {
+        (false, unassigned)
+    } else {
+        (true, unassigned - requested)
+    }
+}
+
+/// A planning hint alone cannot spend. Every POST still calls reserve.
+pub fn horizon(remaining: u32, available: u32) -> u32
+    ensures {r => r <= 4 && r <= remaining && r <= available }
+    ensures {r => r == 4 || r == remaining || r == available }
+{
+    let n = if remaining < available { remaining } else { available }
+    if n > 4 { 4 } else { n }
+}
+
+/// A restarted process or intervening debit invalidates the advertised ordinal.
+pub fn current(expected: u32, ordinal: u32, same_epoch: bool) -> bool
+    ensures {r => !r || (expected == ordinal && 0 < ordinal && same_epoch) }
+    ensures {r => !(expected == ordinal && 0 < ordinal && same_epoch) || r }
+{
+    same_epoch && ordinal > 0 && ordinal == expected
+}
+
+/// Check a credential lease both before planning and before committing a dispatch.
+pub fn active(now: u64, expires: u64, unchanged: bool) -> bool
+    ensures {r => !r || (now < expires && unchanged) }
+    ensures {r => !(now < expires && unchanged) || r }
+{
+    unchanged && now < expires
+}
+
+/// The optional second implementation must return the identical decision and balance.
+pub fn authorize(
+    remaining: u32,
+    tokens: u32,
+    exact: bool,
+    priced: bool,
+    halted: bool,
+    fresh: bool,
+    leased: bool,
+) -> (bool, u32)
+    ensures {r => !r.0 || (fresh && leased && !halted && exact && priced && 0 < tokens && tokens <= 4096 && 0 < remaining && r.1 + 1 == remaining) }
+    ensures {r => !(fresh && leased && !halted && exact && priced && 0 < tokens && tokens <= 4096 && 0 < remaining) || r.0 }
+    ensures {r => r.0 || r.1 == remaining }
+    ensures {r => conserves(remaining, r.0, r.1) }
+{
+    reserve(
+        remaining,
+        tokens,
+        exact,
+        priced,
+        halted || !fresh || !leased,
+    )
+}
+
+/// Recheck the privacy decision when choosing among healthy, affordable routes.
+pub fn eligible_route(cloud: bool, allowed: bool, healthy: bool, fits: bool, idle: bool) -> bool
+    ensures {r => r == eligible(cloud, allowed, healthy, fits, idle) }
+    ensures {r => !r || (healthy && fits && idle && (!cloud || allowed)) }
+{
+    (!cloud || allowed) && healthy && fits && idle
+}
+
+/// A missing, ambiguous or post-debit response must retain its reservation.
+pub fn local_refusal(trusted: bool, bound: bool, before_debit: bool, verified: bool) -> bool
+    ensures {r => !r || (trusted && bound && before_debit && !verified) }
+    ensures {r => !(trusted && bound && before_debit && !verified) || r }
+{
+    trusted && bound && before_debit && !verified
+}
+
+/// Only checked outcomes count. Four samples qualify, 75% promotes, below 50% demotes.
+pub fn quality_tier(passed: u32, checked: u32) -> u32
+    ensures {r => r <= 2 }
+    ensures {r => !(checked < 4) || r == 1 }
+    ensures {r => !(checked < passed) || r == 1 }
+    ensures {r => r != 2 || (4 <= checked && passed <= checked && 3 * checked.to_u64() <= 4 * passed.to_u64()) }
+    ensures {r => !(4 <= checked && passed <= checked && 3 * checked.to_u64() <= 4 * passed.to_u64()) || r == 2 }
+    ensures {r => r != 0 || (4 <= checked && 2 * passed.to_u64() < checked.to_u64()) }
+    ensures {r => !(4 <= checked && 2 * passed.to_u64() < checked.to_u64()) || r == 0 }
+{
+    if checked < 4 || passed > checked {
+        1
+    } else if 4 * passed.to_u64() >= 3 * checked.to_u64() {
+        2
+    } else if 2 * passed.to_u64() < checked.to_u64() {
+        0
+    } else {
+        1
+    }
+}

@@ -1,0 +1,327 @@
+//! Optional, independent Rattle veto. No strings from the prompt, secrets,
+//! model IDs or provider errors are ever passed to this executable.
+namespace rr.checker
+
+const INVALID: str = "expected a pinned, executable Rattle policy on x86-64 Linux"
+const MISSING: str = "set RR_RATTLE and RR_RATTLE_SHA256 together"
+
+@derive(Copy)
+pub struct Decision {
+    pub frame: [u8; 64]
+    pub expected: [u8; 6]
+}
+
+fn put_u32_le(mut frame: [u8; 64], at: u64, n: u32) {
+    frame[at] = (n & 255).to_u8()
+    frame[at + 1] = ((n >> 8) & 255).to_u8()
+    frame[at + 2] = ((n >> 16) & 255).to_u8()
+    frame[at + 3] = ((n >> 24) & 255).to_u8()
+}
+
+priv fn new(
+    op: u8,
+    flags: [bool],
+    words: [u64],
+    ok: bool,
+    n: u32,
+    pending: bool,
+) -> Decision {
+    let frame: [u8; 64] = [0u8; 64]
+    frame[0] = op
+    for i in 0..flags.len() {
+        if flags[i] {
+            frame[1] = frame[1] | (1u8 << i.to_u8())
+        }
+    }
+    for i in 0..words.len() {
+        let base = 8 + i * 8
+        let w = words[i]
+        for j in 0..8 {
+            frame[base + j] = ((w >> (j * 8).to_u8()) & 255).to_u8()
+        }
+    }
+    let expected: [u8; 6] = [0u8; 6]
+    expected[0] = if ok { 1 } else { 0 }
+    expected[1] = (n & 255).to_u8()
+    expected[2] = ((n >> 8) & 255).to_u8()
+    expected[3] = ((n >> 16) & 255).to_u8()
+    expected[4] = ((n >> 24) & 255).to_u8()
+    expected[5] = if pending { 1 } else { 0 }
+    Decision { frame, expected }
+}
+
+pub fn allocation(left: u32, requested: u32, result: (bool, u32)) -> Decision {
+    new('A', [], [left.to_u64(), requested.to_u64()], result.0, result.1, false)
+}
+
+pub fn window(remaining: u32, available: u32, window_n: u32) -> Decision {
+    new(
+        'H',
+        [],
+        [remaining.to_u64(), available.to_u64()],
+        window_n > 0,
+        window_n,
+        false,
+    )
+}
+
+pub fn ordinal(expected: u32, actual: u32, same_epoch: bool, accepted: bool) -> Decision {
+    new(
+        'O',
+        [same_epoch],
+        [expected.to_u64(), actual.to_u64()],
+        accepted,
+        0,
+        false,
+    )
+}
+
+pub fn grant(now: u64, expires: u64, unchanged: bool, active: bool) -> Decision {
+    new('T', [unchanged], [now, expires], active, 0, false)
+}
+
+pub fn dispatch(remaining: u32, tokens: u32, flags: [bool; 5]) -> (bool, Decision) {
+    let (ok, left) = policy.authorize(
+        remaining,
+        tokens,
+        flags[0],
+        flags[1],
+        flags[2],
+        flags[3],
+        flags[4],
+    )
+    let f: [bool] = [flags[0], flags[1], flags[2], flags[3], flags[4]]
+    (ok, new('G', f, [remaining.to_u64(), tokens.to_u64()], ok, left, false))
+}
+
+pub fn journal(remaining: u32, pending: bool, event: u8) -> Decision {
+    let (ok, left, next) = policy.step(remaining, pending, event)
+    let d = new(
+        'S',
+        [pending],
+        [remaining.to_u64()],
+        ok,
+        left,
+        next,
+    )
+    d.frame[3] = event
+    d
+}
+
+/// Each frame holds up to thirty whole attempt positions.
+pub fn fragment(bytes: [u8], used: u64) -> Decision {
+    let remaining = ((bytes.len() - used) / 2).to_u32()
+    let d = new('J', [], [], true, remaining, used % 2 == 1)
+    d.frame[2] = bytes.len().to_u8()
+    d.frame[3] = (bytes.len() / 2).to_u8()
+    for i in 0..bytes.len() {
+        d.frame[4 + i] = bytes[i]
+    }
+    d
+}
+
+pub fn usage(words: [u64; 6], ok: bool) -> Decision {
+    new('B', [], words, ok, 0, false)
+}
+
+pub fn release(cost: [u8], flags: [bool; 4]) -> Option<Decision> {
+    if cost.len() > 60 {
+        return .None
+    }
+    let d = new(
+        'L',
+        [flags[0], flags[1], flags[2], flags[3]],
+        [],
+        true,
+        0,
+        false,
+    )
+    d.frame[2] = cost.len().to_u8()
+    for i in 0..cost.len() {
+        d.frame[4 + i] = cost[i]
+    }
+    .Some(d)
+}
+
+pub struct Checker {
+    pub program_fd: i32
+    pub sha256: str
+}
+
+pub fn open(path: str, hash: str) -> Option<Checker> needs { std.sys.Fs, std.os.Libc } {
+    if !std.path.is_abs(path) || hash.len() != 64 {
+        return .None
+    }
+    if !rr.checker.hash_shape(hash) {
+        return .None
+    }
+    let canonical = try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if canonical != path {
+        return .None
+    }
+    let .Some(st) = rr.fsx.lstat_of(path) else {
+        return .None
+    }
+    if !rr.fsx.is_regular(st) {
+        return .None
+    }
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let c = Checker { program_fd: std.os.into_raw(move fd), sha256: hash.clone() }
+    if executable(c) is .None {
+        rr.fsx.close_raw(c.program_fd)
+        return .None
+    }
+    .Some(c)
+}
+
+fn hash_shape(hash: str) -> bool {
+    for i in 0..hash.len() {
+        let b = hash.byte(i)
+        if !rr.ascii_hex_lower(b) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn clone_checker(c: Checker) -> Checker {
+    Checker { program_fd: c.program_fd, sha256: c.sha256.clone() }
+}
+
+pub fn executable(c: Checker) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    let .Some(st) = rr.fsx.raw_fstat(c.program_fd) else {
+        return .None
+    }
+    let mode = std.sys.stat_mode(st)
+    let len_i = std.sys.stat_size(st)
+    if len_i <= 0 { return .None }
+    let len = len_i.to_u64()
+    if !rr.fsx.is_regular(st)
+        || (mode & 0o6022) != 0
+        || (mode & 0o100) == 0
+        || len < 4
+        || len > 4_194_304
+    {
+        return .None
+    }
+    let .Some(data) = rr.fsx.raw_read_exact(c.program_fd, len) else {
+        return .None
+    }
+    if data.len() < 4 || data[0] != 0x7f || data[1] != 'E' || data[2] != 'L' || data[3] != 'F' {
+        return .None
+    }
+    let digest = rr.hex_lower(std.crypto.sha256(data))
+    if digest != c.sha256 {
+        return .None
+    }
+    .Some("/proc/self/fd/${c.program_fd}")
+}
+
+pub fn configured() -> Option<Checker> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } fails { rr.Err } {
+    let path_env = std.sys.Env.var("RR_RATTLE")
+    let hash_env = std.sys.Env.var("RR_RATTLE_SHA256")
+    if path_env is .None && hash_env is .None {
+        return .None
+    }
+    if path_env is .Some(_) && hash_env is .Some(_) {
+        let .Some(path) = path_env else { fail rr.Err { msg: INVALID } }
+        let .Some(hash) = hash_env else { fail rr.Err { msg: INVALID } }
+        let .Some(checker) = open(path, hash) else {
+            fail rr.Err { msg: INVALID }
+        }
+        // Detect wrong artifacts and protocol revisions before binding.
+        let (_, allow) = dispatch(3, 32, [true, true, false, true, true])
+        let (_, deny) = dispatch(3, 32, [true, false, false, true, true])
+        let alloc = allocation(4, 1, (true, 3))
+        let win = window(12, 9, 4)
+        let ord = ordinal(2, 1, true, false)
+        let gr = grant(8, 8, true, false)
+        let j1 = journal(3, false, 'D')
+        let use_d = usage([4, 1, 5, 32, 0, 0], true)
+        let rel = release(b"0.00", [true, false, true, true]) ?? fail rr.Err { msg: INVALID }
+        let j2 = journal(2, true, 'Z')
+        let decisions: [Decision] = [allow, deny, alloc, win, ord, gr, j1, use_d, rel, j2]
+        if !verify(checker, decisions) {
+            fail rr.Err { msg: INVALID }
+        }
+        return .Some(checker)
+    }
+    fail rr.Err { msg: MISSING }
+}
+
+pub fn verify(c: Checker, decisions: [Decision]) -> bool needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let .Some(binary) = executable(c) else {
+        return false
+    }
+    let cmd = std.sys.command("/usr/bin/env")
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, binary)
+    std.sys.in_dir(mut cmd, "/")
+    std.sys.timeout(mut cmd, 2_000_000_000)
+    let child = try {
+        std.sys.spawn_stdin(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    for i in 0..decisions.len() {
+        let wrote = try {
+            child.write_all(decisions[i].frame)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !wrote {
+            child.abort()
+            return false
+        }
+    }
+    child.close_stdin()
+    let want_len = decisions.len() * 6
+    let out = std.bytes.Bytes.new()
+    loop {
+        if out.len() > want_len {
+            child.abort()
+            return false
+        }
+        let got = try {
+            child.read_some(mut out)?
+        } catch {
+            std.sys.IoError { .. } => {
+                child.abort()
+                return false
+            },
+        }
+        if got == 0 {
+            break
+        }
+    }
+    if out.len() != want_len {
+        child.abort()
+        return false
+    }
+    for i in 0..decisions.len() {
+        for j in 0..6 {
+            if out.view_of()[i * 6 + j] != decisions[i].expected[j] {
+                child.abort()
+                return false
+            }
+        }
+    }
+    let status = try {
+        child.close_exit()?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    match status {
+        std.sys.Exit.Code { code } => code == 0,
+        _ => false,
+    }
+}

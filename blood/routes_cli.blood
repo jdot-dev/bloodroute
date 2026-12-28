@@ -1,0 +1,345 @@
+//! `rr routes` command group.
+namespace rr.routes_cli
+
+const HELP: str = """
+Usage: rr routes <command> [FILE] [options]
+
+  providers                     List built-in endpoints and documentation
+
+  example STATE [--claude]      Print a starter manifest using this absolute state path
+                                --claude selects pinned Sonnet and Haiku routes
+  init FILE                     Create route state once from a private manifest
+  status FILE                   Inspect account budgets, health and pending attempts
+  explain FILE ID               Preview selection without sending a prompt
+                                [--tokens N] [--bytes N] [--tools] [--stream]
+  models FILE ACCOUNT           Query one upstream model list (GET only)
+  serve FILE                    Serve named routes on the configured loopback port
+  ack FILE ACCOUNT ATTEMPT      Acknowledge a reviewed pending debit while stopped
+
+Use --allow-unpriced with serve, status, explain or models for unpriced paths.
+They can incur charges. Checked routes can send prompts to OpenRouter.
+Supply RR_CLIENT_KEY to serve. Set only RR_KEY_* variables named in the file.
+Clients use rr ask --route ID or rr mcp --route ID with RR_CLIENT_KEY and RR_PORT.
+See docs/routing.md for an example and recovery steps.
+"""
+
+const ROUTES_EXAMPLE: str = """
+{
+  "port": 20139,
+  "state": "/replace/with/private/directory/attempts",
+  "accounts": [
+    {
+      "id": "workstation",
+      "api": "local",
+      "base_url": "http://127.0.0.1:8080/v1",
+      "daily": 1000,
+      "rpm": 30
+    },
+    {
+      "id": "primary",
+      "provider": "groq",
+      "key_env": "RR_KEY_GROQ",
+      "daily": 20,
+      "rpm": 3
+    },
+    {
+      "id": "alternate",
+      "provider": "mistral",
+      "key_env": "RR_KEY_MISTRAL",
+      "daily": 10,
+      "rpm": 2
+    }
+  ],
+  "routes": [
+    {
+      "id": "private",
+      "access": "local",
+      "targets": [
+        {
+          "account": "workstation",
+          "model": "replace-with-local-model",
+          "max_tokens": 4096,
+          "stream": true
+        }
+      ]
+    },
+    {
+      "id": "cloud",
+      "access": "unpriced",
+      "max_attempts": 2,
+      "targets": [
+        {
+          "account": "primary",
+          "model": "replace-with-groq-model",
+          "max_tokens": 2048,
+          "stream": true,
+          "tools": true
+        },
+        {
+          "account": "alternate",
+          "model": "replace-with-mistral-model",
+          "max_tokens": 1024,
+          "priority": 1
+        }
+      ]
+    }
+  ]
+}
+"""
+
+const CLAUDE_EXAMPLE: str = """
+{
+  "port": 20139,
+  "state": "/replace/with/private/directory/attempts",
+  "accounts": [
+    {
+      "id": "anthropic",
+      "provider": "anthropic",
+      "key_env": "RR_KEY_ANTHROPIC",
+      "daily": 10,
+      "rpm": 2
+    }
+  ],
+  "routes": [
+    {
+      "id": "claude",
+      "access": "unpriced",
+      "targets": [
+        {
+          "account": "anthropic",
+          "model": "claude-sonnet-5-5",
+          "expected_model": "claude-sonnet-5-5",
+          "max_tokens": 4096
+        }
+      ]
+    },
+    {
+      "id": "claude-haiku",
+      "access": "unpriced",
+      "targets": [
+        {
+          "account": "anthropic",
+          "model": "claude-haiku-5-5",
+          "expected_model": "claude-haiku-5-5",
+          "max_tokens": 4096
+        }
+      ]
+    }
+  ]
+}
+"""
+
+fn set_state(move v: std.json.Value, state_path: str) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys.get(i) == "state" {
+                    values.set(i, rr.wire.vstr(state_path))
+                    return .Object { keys, values }
+                }
+            }
+            keys.push("state".clone())
+            values.push(rr.wire.vstr(state_path))
+            .Object { keys, values }
+        },
+        other => other,
+    }
+}
+
+fn requirements(args: Vec<str>) -> rr.routes_chat.Needs fails { rr.Err } {
+    let n = rr.routes_chat.Needs { tokens: 0, bytes: 0, stream: false, tools: false, high_temperature: false }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--stream" && !n.stream {
+            n.stream = true
+        } else if arg == "--tools" && !n.tools {
+            n.tools = true
+        } else if arg == "--tokens" && n.tokens == 0 {
+            if i + 1 >= args.len() {
+                fail rr.Err { msg: HELP }
+            }
+            i += 1
+            let .Some(v) = rr.parse_u32(args[i]) else {
+                fail rr.Err { msg: HELP }
+            }
+            if v < 1 || v > 65536 {
+                fail rr.Err { msg: HELP }
+            }
+            n.tokens = v
+        } else if arg == "--bytes" && n.bytes == 0 {
+            if i + 1 >= args.len() {
+                fail rr.Err { msg: HELP }
+            }
+            i += 1
+            let .Some(v) = rr.parse_u64(args[i]) else {
+                fail rr.Err { msg: HELP }
+            }
+            if v < 1 || v > rr.BODY_LIMIT {
+                fail rr.Err { msg: HELP }
+            }
+            n.bytes = v
+        } else {
+            fail rr.Err { msg: HELP }
+        }
+        i += 1
+    }
+    if n.tokens == 0 {
+        n.tokens = rr.routes_chat.default_tokens()
+    }
+    n
+}
+
+pub fn run(args: Vec<str>) needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.Threads,
+    std.sys.Net,
+    http.Client,
+    std.sys.Poll,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+    http.HostLookup,
+} fails { rr.Err } {
+    if args.len() == 0 || (args.len() == 1 && (args[0] == "-h" || args[0] == "--help")) {
+        rr.write_stdout("$HELP\n")?
+        return
+    }
+    let allow_unpriced = args[args.len() - 1] == "--allow-unpriced"
+    let parts: Vec<str> = []
+    for i in 0..args.len() {
+        if !(allow_unpriced && i == args.len() - 1) {
+            parts.push(args[i].clone())
+        }
+    }
+    if parts.len() == 1 && parts[0] == "providers" {
+        let value0 = rr.routes_config.presets_json()
+        let value = rr.wire.sort_keys(move value0)
+        rr.write_stdout("${value.encode()}\n")?
+        return
+    }
+    if parts.len() < 2 {
+        fail rr.Err { msg: HELP }
+    }
+    let command = parts[0].clone()
+    let path = parts[1].clone()
+    let rest: Vec<str> = []
+    for i in 2..parts.len() {
+        rest.push(parts[i].clone())
+    }
+    if command == "example" && !allow_unpriced {
+        if !std.path.is_abs(path) {
+            fail rr.Err { msg: "use an absolute path for the route state" }
+        }
+        let sample: str = ""
+        if rest.len() == 0 {
+            sample = ROUTES_EXAMPLE
+        } else if rest.len() == 1 && rest[0] == "--claude" {
+            sample = CLAUDE_EXAMPLE
+        } else {
+            fail rr.Err { msg: HELP }
+        }
+        let .Some(parsed) = rr.wire.parse_value(std.bytes.of_str(sample)) else {
+            fail rr.Err { msg: HELP }
+        }
+        let example = set_state(move parsed, path)
+        let example = rr.wire.sort_keys(move example)
+        let text = std.json.encode_pretty(example)
+        rr.write_stdout("$text\n")?
+        return
+    }
+    let config = rr.routes_config.read(path)?
+    if command == "init" && rest.len() == 0 && !allow_unpriced {
+        rr.routes_state.init(config.state)?
+        rr.write_stdout("Created private state for ${config.accounts.len()} accounts and ${config.routes.len()} routes\n")?
+        return
+    }
+    if command == "ack" && rest.len() == 2 && !allow_unpriced {
+        let .Some(id) = rr.parse_u64(rest[1]) else {
+            fail rr.Err { msg: HELP }
+        }
+        let store = rr.routes_state.open(config.state)?
+        rr.routes_state.finish(mut store, rest[0], id, rr.routes_state.Outcome.Reviewed)?
+        rr.write_stdout("Review recorded. The attempt remains charged to the account.\n")?
+        return
+    }
+    let key = std.sys.Env.var("RR_CLIENT_KEY")
+    rr.routes_config.load_keys(mut config, key)?
+    if command == "serve" && rest.len() == 0 {
+        let .Some(k) = key else {
+            fail rr.Err { msg: "RR_CLIENT_KEY" }
+        }
+        rr.validate_key(k)?
+        let checker = rr.checker.configured()?
+        let store = rr.routes_state.open(config.state)?
+        let port = config.port
+        let engine = rr.routes_dispatch.EngineState {
+            manifest: config,
+            allow_unpriced,
+            client_key: k.clone(),
+            store,
+            checker,
+        }
+        let state = std.sync.Shared.new_mutex<rr.routes_dispatch.EngineState>(engine)
+        let failed: Option<rr.Err> = try {
+            rr.routes_dispatch.serve(state, port, allow_unpriced)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        std.sync.Shared.release_mutex(state)
+        if failed is .Some(e) {
+            fail e
+        }
+        return
+    }
+    if command == "models" && rest.len() == 1 {
+        let .Some(account) = rr.routes_config.account_of(config, rest[0]) else {
+            fail rr.Err { msg: "unknown account" }
+        }
+        if rr.routes_config.api_metered(account.api) && !allow_unpriced {
+            fail rr.Err { msg: "use --allow-unpriced to query this account" }
+        }
+        let value = rr.routes_dispatch.catalog(account)?
+        let value = rr.wire.sort_keys(move value)
+        rr.write_stdout("${value.encode()}\n")?
+        return
+    }
+    if command == "status" && rest.len() == 0 {
+        let data = rr.routes_state.read(config.state)?
+        let at = rr.routes_state.now()?
+        let value = rr.routes_plan.status(config, data, at, allow_unpriced, [])
+        let value = rr.wire.sort_keys(move value)
+        rr.write_stdout("${value.encode()}\n")?
+        return
+    }
+    if command == "explain" && rest.len() >= 1 {
+        let route: Option<rr.routes_config.Route> = .None
+        for r in config.routes {
+            if r.id == rest[0] {
+                route = .Some(rr.routes_config.clone_route(r))
+                break
+            }
+        }
+        let .Some(route_val) = route else {
+            fail rr.Err { msg: "unknown route" }
+        }
+        let flags: Vec<str> = []
+        for i in 1..rest.len() {
+            flags.push(rest[i].clone())
+        }
+        let need = requirements(flags)?
+        let data = rr.routes_state.read(config.state)?
+        let at = rr.routes_state.now()?
+        let value = rr.routes_plan.inspect(config, data, at, allow_unpriced, route_val, need, [])
+        let value = rr.wire.sort_keys(move value)
+        rr.write_stdout("${value.encode()}\n")?
+        return
+    }
+    fail rr.Err { msg: HELP }
+}

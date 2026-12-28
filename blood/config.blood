@@ -1,0 +1,69 @@
+//! Single-lane environment configuration for the checked gateway.
+namespace rr.config
+
+pub struct Config {
+    pub model: str
+    pub client: str
+    pub provider: str
+    pub port: u16
+    pub requests: u32
+}
+
+pub fn number_u16(name: str, default: u16) -> u16 needs { std.sys.Env } fails { rr.Err } {
+    let .Some(v) = std.sys.Env.var(name) else {
+        return default
+    }
+    let .Some(n) = rr.parse_u64(v) else {
+        fail rr.Err { msg: name.clone() }
+    }
+    if n > std.u16.MAX {
+        fail rr.Err { msg: name.clone() }
+    }
+    n.to_u16()
+}
+
+pub fn number_u32(name: str, default: u32) -> u32 needs { std.sys.Env } fails { rr.Err } {
+    let .Some(v) = std.sys.Env.var(name) else {
+        return default
+    }
+    let .Some(n) = rr.parse_u64(v) else {
+        fail rr.Err { msg: name.clone() }
+    }
+    if n > std.u32.MAX {
+        fail rr.Err { msg: name.clone() }
+    }
+    n.to_u32()
+}
+
+pub fn load(model: str, requests: u32) -> Config needs { std.sys.Env } fails { rr.Err } {
+    let .Some(client) = std.sys.Env.var("RR_CLIENT_KEY") else {
+        fail rr.Err { msg: "RR_CLIENT_KEY" }
+    }
+    let .Some(provider) = std.sys.Env.var("RR_OPENROUTER_KEY") else {
+        fail rr.Err { msg: "RR_OPENROUTER_KEY" }
+    }
+    let port = number_u16("RR_PORT", rr.DEFAULT_PORT)?
+    Config { model: model.clone(), client, provider, port, requests }
+}
+
+pub fn validate(c: Config) fails { rr.Err } {
+    rr.validate_budget(c.model, c.requests)?
+    rr.validate_key(c.client)?
+    rr.validate_key(c.provider)?
+    if c.client == c.provider {
+        fail rr.Err { msg: "keys must differ" }
+    }
+    if c.port == 0 {
+        fail rr.Err { msg: "invalid port" }
+    }
+}
+
+pub fn clone_config(c: Config) -> Config {
+    Config {
+        model: c.model.clone(),
+        client: c.client.clone(),
+        provider: c.provider.clone(),
+        port: c.port,
+        requests: c.requests,
+    }
+}

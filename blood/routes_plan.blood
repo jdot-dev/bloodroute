@@ -1,0 +1,194 @@
+//! Inspection and dispatch use the same filters and ordering.
+namespace rr.routes_plan
+
+pub struct Candidate {
+    pub account: rr.routes_config.Account
+    pub target: rr.routes_config.Target
+    pub blocked: Option<str>
+    pub speed: u64
+    pub last: u64
+}
+
+pub fn clone_candidate(c: Candidate) -> Candidate {
+    Candidate {
+        account: rr.routes_config.clone_account(c.account),
+        target: rr.routes_config.clone_target(c.target),
+        blocked: if c.blocked is .Some(x) { .Some(x.clone()) } else { .None },
+        speed: c.speed,
+        last: c.last,
+    }
+}
+
+fn cmp_candidate(a: Candidate, b: Candidate) -> std.Ordering {
+    let ab = a.blocked is .Some(_)
+    let bb = b.blocked is .Some(_)
+    if ab != bb {
+        return if ab { std.Ordering.Greater } else { std.Ordering.Less }
+    }
+    if a.target.priority != b.target.priority {
+        return if a.target.priority < b.target.priority { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    if a.speed != b.speed {
+        return if a.speed < b.speed { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    if a.last != b.last {
+        return if a.last < b.last { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    std.Ordering.Equal
+}
+
+fn lookup_usage(data: rr.routes_state.Snapshot, account: str) -> rr.routes_state.Usage {
+    if data.accounts.lookup(account) is .Some(u) {
+        rr.routes_state.clone_usage(u)
+    } else {
+        rr.routes_state.empty_usage()
+    }
+}
+
+fn id_in_live(live_ids: Vec<u64>, id: u64) -> bool {
+    for x in live_ids {
+        if x == id {
+            return true
+        }
+    }
+    false
+}
+
+pub fn candidates(
+    m: rr.routes_config.Manifest,
+    data: rr.routes_state.Snapshot,
+    at: u64,
+    allow_unpriced: bool,
+    route: rr.routes_config.Route,
+    need: rr.routes_chat.Needs,
+    live_ids: Vec<u64>,
+) -> Vec<Candidate> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let rows: Vec<Candidate> = []
+    for t in route.targets {
+        let target = rr.routes_config.clone_target(t)
+        let .Some(account) = rr.routes_config.account_of(m, target.account) else {
+            continue
+        }
+        let u = lookup_usage(data, account.id)
+        let blocked: Option<str> = .None
+        if route.access is .Unpriced && !allow_unpriced {
+            blocked = .Some("unpriced_disabled".clone())
+        } else {
+            let mm = rr.routes_chat.mismatch(need, target, account.api)
+            if mm is .Some(_) {
+                blocked = mm
+            } else {
+                let live = if u.pending is .Some(pid) { id_in_live(live_ids, pid) } else { false }
+                blocked = rr.routes_state.blocked(u, account, at, live)
+            }
+        }
+        let speed: u64 = if route.strategy is .Latency { u.latency_ms } else { 0 }
+        rows.push(Candidate {
+            account,
+            target,
+            blocked,
+            speed,
+            last: u.last,
+        })
+    }
+    rows.sort_by { a, b => cmp_candidate(a, b) }
+    rows
+}
+
+pub fn inspect(
+    m: rr.routes_config.Manifest,
+    data: rr.routes_state.Snapshot,
+    at: u64,
+    allow_unpriced: bool,
+    route: rr.routes_config.Route,
+    need: rr.routes_chat.Needs,
+    live_ids: Vec<u64>,
+) -> std.json.Value needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let rows = candidates(m, data, at, allow_unpriced, rr.routes_config.clone_route(route), need, live_ids)
+    let cands: Vec<std.json.Value> = []
+    let selected: Option<std.json.Value> = .None
+    for c in rows {
+        let u = lookup_usage(data, c.account.id)
+        let (daily, minute) = rr.routes_state.remaining(u, c.account.daily, c.account.rpm, at)
+        let o = std.json.object()
+        o.push("account", rr.wire.vstr(c.account.id))
+        o.push("api", rr.wire.vstr(rr.routes_config.api_name(c.account.api)))
+        if c.account.provider is .Some(p) {
+            o.push("provider", rr.wire.vstr(p))
+        } else {
+            o.push("provider", rr.wire.vnull())
+        }
+        o.push("model", rr.wire.vstr(c.target.model))
+        o.push("priority", rr.wire.vu64(c.target.priority.to_u64()))
+        if c.blocked is .Some(b) {
+            o.push("blocked", rr.wire.vstr(b))
+        } else {
+            o.push("blocked", rr.wire.vnull())
+        }
+        o.push("daily_left", rr.wire.vu64(daily.to_u64()))
+        o.push("minute_left", rr.wire.vu64(minute.to_u64()))
+        let cooldown = if u.cooldown_until > at { u.cooldown_until - at } else { 0 }
+        o.push("cooldown_seconds", rr.wire.vu64(cooldown))
+        if u.pending is .Some(pid) {
+            o.push("pending", rr.wire.vu64(pid))
+        } else {
+            o.push("pending", rr.wire.vnull())
+        }
+        o.push("last_outcome", rr.wire.vstr(u.last_outcome))
+        o.push("latency_ms", rr.wire.vu64(u.latency_ms))
+        o.push("completed", rr.wire.vu64(u.completed))
+        o.push("usage_reports", rr.wire.vu64(u.usage_reports))
+        o.push("prompt_tokens", rr.wire.vu64(u.prompt_tokens))
+        o.push("completion_tokens", rr.wire.vu64(u.completion_tokens))
+        o.push("stream", rr.wire.vb(c.target.stream))
+        o.push("tools", rr.wire.vb(c.target.tools))
+        o.push("max_tokens", rr.wire.vu64(c.target.max_tokens.to_u64()))
+        let mib = if c.target.max_input_bytes is .Some(x) { x } else { rr.BODY_LIMIT }
+        o.push("max_input_bytes", rr.wire.vu64(mib))
+        if c.target.expected_model is .Some(em) {
+            o.push("expected_model", rr.wire.vstr(em))
+        }
+        if c.blocked is .None && selected is .None {
+            let sel = std.json.object()
+            sel.push("account", rr.wire.vstr(c.account.id))
+            sel.push("model", rr.wire.vstr(c.target.model))
+            selected = .Some(rr.wire.vobj(move sel))
+        }
+        cands.push(rr.wire.vobj(move o))
+    }
+    let out = std.json.object()
+    out.push("id", rr.wire.vstr(route.id))
+    out.push("access", rr.wire.vstr(rr.routes_config.access_name(route.access)))
+    out.push("strategy", rr.wire.vstr(rr.routes_config.strategy_name(route.strategy)))
+    let attempts = if route.max_attempts is .Some(x) { x } else { 1 }
+    out.push("max_attempts", rr.wire.vu64(attempts))
+    if selected is .Some(s) {
+        out.push("selected", s)
+    } else {
+        out.push("selected", rr.wire.vnull())
+    }
+    out.push("candidates", rr.wire.array_of(cands))
+    rr.wire.vobj(move out)
+}
+
+pub fn default_needs() -> rr.routes_chat.Needs {
+    rr.routes_chat.Needs { tokens: 0, bytes: 0, stream: false, tools: false, high_temperature: false }
+}
+
+pub fn status(
+    m: rr.routes_config.Manifest,
+    data: rr.routes_state.Snapshot,
+    at: u64,
+    allow_unpriced: bool,
+    live_ids: Vec<u64>,
+) -> std.json.Value needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let routes: Vec<std.json.Value> = []
+    for r in m.routes {
+        routes.push(inspect(m, data, at, allow_unpriced, rr.routes_config.clone_route(r), default_needs(), live_ids.clone()))
+    }
+    let out = std.json.object()
+    out.push("sequence", rr.wire.vu64(data.sequence))
+    out.push("allow_unpriced", rr.wire.vb(allow_unpriced))
+    out.push("routes", rr.wire.array_of(routes))
+    rr.wire.vobj(move out)
+}

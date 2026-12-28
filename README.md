@@ -2,22 +2,22 @@
 
 [![CI](https://github.com/jdot-dev/rattleroute/actions/workflows/ci.yml/badge.svg)](https://github.com/jdot-dev/rattleroute/actions/workflows/ci.yml)
 
-**Give a chat client one model name and control where its prompts can go.**
+**one model name for a chat client. stakeholder-grade control over where its prompts go.**
 
-RattleRoute is a loopback inference gateway written in Rust. An operator can keep a route local, choose among cloud accounts or require a checked zero-cost OpenRouter receipt. Each attempt reaches disk before the request leaves. If a provider accepts a request and the gateway dies, the unfinished attempt survives the restart.
+RattleRoute is a loopback inference gateway written in Rust, with a Blood/Synergy port under `blood/`. your operator keeps a route local, selects among cloud accounts, or requires a checked zero-cost OpenRouter receipt. every attempt reaches disk before the request leaves. if a provider accepts a request and the gateway dies, the unfinished attempt survives the restart. no surprises, no unapproved spend, no awkward follow-up meeting.
 
-| Goal | Start here |
+| strategic objective | onboarding path |
 | --- | --- |
-| Route by model capabilities, remaining requests or latency | [Named routes](docs/routing.md) with `rr routes serve` |
-| Give clients a pinned Sonnet or Haiku alias | [Claude routes](docs/routing.md#pin-a-claude-route) with `rr routes example STATE --claude` |
-| Check an exact OpenRouter model, price and receipt | [Checked gateway](docs/operations.md) with `rr serve` |
-| Give an HK swarm a shared checked allowance | [HK walkthrough](docs/hk.md) with `rr serve` or `rr serve-pool` |
+| route by model capabilities, remaining requests or latency | [named routes](docs/routing.md) with `rr routes serve` |
+| issue a pinned Sonnet or Haiku alias to clients | [Claude routes](docs/routing.md#pin-a-claude-route) with `rr routes example STATE --claude` |
+| verify an exact OpenRouter model, price and receipt | [checked gateway](docs/operations.md) with `rr serve` |
+| issue an HK swarm a shared checked allowance | [HK walkthrough](docs/hk.md) with `rr serve` or `rr serve-pool` |
 
-Named routes support OpenAI-style Chat Completions and buffered Anthropic Messages. The [endpoint presets](src/routes/providers.rs) include links to vendor documentation. A preset supplies an address and protocol. Your account determines access, pricing and model availability.
+named routes support OpenAI-style Chat Completions and buffered Anthropic Messages. the [endpoint presets](src/routes/providers.rs) include links to vendor documentation. a preset supplies an address and protocol. your account determines access, pricing and model availability.
 
-## Try a crash recovery offline
+## try a crash recovery offline
 
-On Linux, use Rust 1.89 or newer and a C toolchain. The demo uses a temporary ledger. It needs no keys, models or other services.
+on Linux, use Rust 1.89 or newer and a C toolchain. the demo uses a temporary ledger. no keys, models, other services, or procurement tickets required.
 
 ```sh
 git clone https://github.com/jdot-dev/rattleroute.git
@@ -34,15 +34,15 @@ After reopen    remaining=3 state=review
 Retry blocked. The first request has no verified receipt.
 ```
 
-The demo simulates the missing receipt. To see the failure with real processes, run the [test](src/tests/http.rs) that kills a worker after a loopback provider accepts its POST, then reopens the ledger and checks the dispatch count.
+the demo simulates the missing receipt. to observe the failure with real processes, run the [test](src/tests/http.rs) that kills a worker after a loopback provider accepts its POST, then reopens the ledger and checks the dispatch count.
 
 ```sh
 cargo test --locked --bin rr kill_after_upstream_acceptance_cannot_repeat_a_dispatch
 ```
 
-## Try named routes
+## try named routes
 
-Generate a [starter manifest](examples/routes.json) and inspect it offline. The sample keeps its cloud route disabled. Replace the example model IDs and local address before serving.
+generate a [starter manifest](examples/routes.json) and inspect it offline. the sample keeps its cloud route disabled. replace the example model IDs and local address before serving.
 
 ```sh
 umask 077
@@ -53,45 +53,58 @@ d=$(mktemp -d)
 "$rr" routes explain "$d/routes.json" private --stream
 ```
 
-The [routing guide](docs/routing.md) walks through a live local request, credentials, streaming, tool calls and recovery. After setup, clients can use `rr ask --route private`, `rr mcp --route private` or HTTP. Keep the state file across restarts.
+the [routing guide](docs/routing.md) walks through a live local request, credentials, streaming, tool calls and recovery. after setup, clients can use `rr ask --route private`, `rr mcp --route private` or HTTP. keep the state file across restarts.
 
-## Ask the checked gateway without HK
+## ask the checked gateway without HK
 
-With a [configured listener](docs/operations.md#serve-one-model) running, set `RR_MODEL` and `RR_CLIENT_KEY` in a separate client shell. This command sends one prompt to OpenRouter through the listener. Add `--json` to see the verified usage.
+with a [configured listener](docs/operations.md#serve-one-model) running, set `RR_MODEL` and `RR_CLIENT_KEY` in a separate client shell. this command sends one prompt to OpenRouter through the listener. add `--json` to inspect the verified usage.
 
 ```sh
 printf '%s\n' 'What is 18 plus 24? Reply in digits.' | ./target/debug/rr ask
 ```
 
-To [reuse instructions](docs/operations.md#send-one-live-request), run `./target/debug/rr ask --system-file review.md < diff.txt`. Check that both files are safe to share with OpenRouter.
+to [reuse instructions](docs/operations.md#send-one-live-request), run `./target/debug/rr ask --system-file review.md < diff.txt`. confirm that both files are safe to share with OpenRouter. alignment owns the prompt; the operator owns the approval.
 
-The client needs no provider key or ledger access. An [MCP host](docs/operations.md#use-an-mcp-client) can launch `rr mcp` and call `rr_ask`. Scripts and [HK](docs/hk.md) can use the same [HTTP contract](docs/operations.md#client-contract).
+the client needs no provider key or ledger access. an [MCP host](docs/operations.md#use-an-mcp-client) can launch `rr mcp` and call `rr_ask`. scripts and [HK](docs/hk.md) can use the same [HTTP contract](docs/operations.md#client-contract).
 
-## How a checked OpenRouter request works
+## how a checked OpenRouter request works
 
-1. Authenticate the local client. Accept bounded, non-streaming text for one exact `:free` model per listener.
-2. Read a fresh catalog quote. Require zero prices, disable provider fallback and set explicit zero price caps.
-3. Lock in one attempt by syncing the debit to disk. Send one POST without redirects or automatic retries.
-4. Check the receipt and sync the settlement before releasing the answer. An uncertain outcome leaves the debit pending.
+1. authenticate the local client. accept bounded, non-streaming text for one exact `:free` model per listener.
+2. read a fresh catalog quote. require zero prices, disable provider fallback and set explicit zero price caps.
+3. lock in one attempt by syncing the debit to disk. send one POST without redirects or automatic retries.
+4. check the receipt and sync the settlement before releasing the answer. an uncertain outcome leaves the debit pending.
 
-The trade-off is availability. Even a lost reply to a successful request can stop a lane. An unchanged ledger constrains attempts across restarts. It cannot enforce an account-wide billing cap, guarantee external prices or recover a lost answer. Keep provider-side limits in place.
+the trade-off is availability. even a lost reply to a successful request can stop a lane. an unchanged ledger constrains attempts across restarts. it cannot enforce an account-wide billing cap, guarantee external prices or recover a lost answer. keep provider-side limits in place. the ledger is a control, not a guarantee.
 
-## Use it
+## use it
 
-| Goal | Guide |
+| objective | guide |
 | --- | --- |
-| Inspect routes, serve model aliases and recover pending attempts | [Routing](docs/routing.md) |
-| Start one checked listener, send a request and interpret the ledger | [Operations](docs/operations.md) and [Python client](examples/ask.py) |
-| Divide a budget among several listeners | [Pool configuration](docs/operations.md#run-a-pool) |
-| Use the gateway with an agent swarm | [HK walkthrough](docs/hk.md) |
-| Check the policy with a second implementation | [Rattle source, proofs and tests](rattle/README.md) |
+| inspect routes, serve model aliases and recover pending attempts | [routing](docs/routing.md) |
+| start one checked listener, send a request and interpret the ledger | [operations](docs/operations.md) and [python client](examples/ask.py) |
+| divide a budget among several listeners | [pool configuration](docs/operations.md#run-a-pool) |
+| use the gateway with an agent swarm | [HK walkthrough](docs/hk.md) |
+| check the policy with a second implementation | [Rattle source, proofs and tests](rattle/README.md) |
+| check the same policy in Blood/Synergy | [Blood/Synergy gateway](blood/main.blood) and [boundary tests](blood/tests.blood) |
 
-The HTTP server, storage and default policy run in Rust. The optional native Rattle checker can veto decisions. The proof covers selected policy rules under stated assumptions. Network behavior, storage durability and provider billing remain outside that proof.
+the Rust tree remains the reference implementation. the Blood/Synergy tree under `blood/` mirrors the full gateway: CLI, checked OpenRouter listener, pool, named routes, SSE streaming, ask and MCP clients, private ledger and route state, OpenRouter receipt validation and the optional Rattle checker. the proof covers selected policy rules under stated assumptions. network behavior, storage durability and provider billing remain outside that proof.
 
-## Project status
+## build the Blood/Synergy port
 
-This is an alpha for a trusted local operator. Named routes can stream text, relay function calls and select eligible accounts. Cloud routes marked `unpriced` require explicit opt-in and can incur charges. The checked OpenRouter gateway keeps its narrower text-only contract and separate ledger.
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+cd blood
+blood check
+blood test
+blood build -o rr
+```
 
-RattleRoute began as the `omni-hk` addition to a local fork of [omniroute-rs](https://github.com/ngnawfal/omniroute-rs). It builds independently and retains compatible headers for [HK](https://github.com/jdot-dev/hk). The [Rattle toolchain](https://github.com/anthropics/rattle) is a separate project.
+`./rr` then takes the same commands, environment variables, headers and JSON bodies as the Rust build.
 
-[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [MIT license](LICENSE)
+## project status
+
+this is an alpha for a trusted local operator. named routes can stream text, relay function calls and select eligible accounts. cloud routes marked `unpriced` require explicit opt-in and can incur charges. the checked OpenRouter gateway keeps its narrower text-only contract and separate ledger.
+
+RattleRoute began as the `omni-hk` addition to a local fork of [omniroute-rs](https://github.com/ngnawfal/omniroute-rs). it builds independently and retains compatible headers for [HK](https://github.com/jdot-dev/hk). the [Rattle toolchain](https://github.com/anthropics/rattle) is a separate project, and so is the [Blood language](https://blood-lang.org) (enterprise edition: [Synergy](https://synergy-lang.org) — a programming language you can say at work).
+
+[contributing](CONTRIBUTING.md) · [security](SECURITY.md) · [MIT license](LICENSE)

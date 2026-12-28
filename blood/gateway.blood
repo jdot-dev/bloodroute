@@ -1,0 +1,633 @@
+//! Loopback listener and strict, single-model checked OpenRouter gateway.
+namespace rr.gateway
+
+pub struct Ticket {
+    pub epoch: str
+    pub ordinal: u32
+    pub value: str
+}
+
+pub struct Lane {
+    pub config: rr.config.Config
+    pub ledger: rr.ledger.Ledger
+    pub lease: Option<rr.lease.Lease>
+    pub lease_closed: bool
+    pub checker: Option<rr.checker.Checker>
+    pub epoch: str
+    pub endpoint: str
+}
+
+pub fn new_lane(move config: rr.config.Config, ledger_path: str) -> Lane needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { rr.Err } {
+    rr.config.validate(config)?
+    let ledger = rr.ledger.open(ledger_path, config.model, config.requests)?
+    let epoch = rr.random_epoch()?
+    Lane {
+        config,
+        ledger,
+        lease: .None,
+        lease_closed: false,
+        checker: .None,
+        epoch,
+        endpoint: rr.OPENROUTER.clone(),
+    }
+}
+
+pub fn close_lane(move l: Lane) needs { std.sys.Fs } {
+    rr.ledger.close(move l.ledger)
+}
+
+/// Verify the locked journal replay against the Rattle checker.
+pub fn audit_ledger(l: rr.ledger.Ledger, c: rr.checker.Checker) needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { rr.Err } {
+    let nl = find_byte(l.image, '\n') ?? fail rr.Err { msg: "Rattle ledger replay failed" }
+    let events: [u8] = l.image[nl + 1..]
+    let width = 2 * l.remaining.to_u64() + (if l.halted { 1 } else { 0 })
+    if events.len() < width {
+        fail rr.Err { msg: "Rattle ledger replay failed" }
+    }
+    let used = events.len() - width
+    let decisions: Vec<rr.checker.Decision> = []
+    let pos: u64 = 0
+    while pos < events.len() {
+        let end = if pos + 60 < events.len() { pos + 60 } else { events.len() }
+        let chunk: [u8] = events[pos..end]
+        let take = if chunk.len() < used { chunk.len() } else { used }
+        used -= take
+        decisions.push(rr.checker.fragment(chunk, take))
+        pos = end
+    }
+    if !rr.checker.verify(c, decisions) {
+        fail rr.Err { msg: "Rattle ledger replay failed" }
+    }
+}
+
+fn find_byte(d: [u8], b: u8) -> Option<u64> {
+    for i in 0..d.len() {
+        if d[i] == b {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// --- Lease and rate helpers -------------------------------------------------
+
+fn check_lease(mut st: Lane) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { rr.Failure } {
+    if st.lease is .Some(l) {
+        if rr.lease.evidence(l, st.lease_closed) is .None {
+            st.lease_closed = true
+            fail rr.Failure.Lease
+        }
+    }
+}
+
+fn lease_grant(mut st: Lane) -> Option<rr.lease.Grant> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    if st.lease is .Some(l) {
+        let g = rr.lease.evidence(l, st.lease_closed)
+        if g is .None {
+            st.lease_closed = true
+        }
+        return g
+    }
+    .None
+}
+
+fn lease_expires(st: Lane) -> Option<u64> {
+    if st.lease is .Some(l) {
+        return .Some(rr.lease.expires_at(l))
+    }
+    .None
+}
+
+fn rate_stats(attempts: Vec<u64>, now: u64) -> (u32, u64) {
+    let recent: u64 = 0
+    let first: u64 = 0
+    let have_first = false
+    for t in attempts {
+        if now >= t && now - t < 60_000_000_000 {
+            if !have_first {
+                first = t
+                have_first = true
+            }
+            recent += 1
+        }
+    }
+    let left: u32 = if recent >= rr.RPM.to_u64() { 0 } else { (rr.RPM.to_u64() - recent).to_u32() }
+    let delay: u64 = if have_first {
+        let elapsed = now - first
+        let rem = 60_000_000_000 - elapsed
+        let ms = (rem + 999_999) / 1_000_000
+        if ms < 1 { 1 } else { ms }
+    } else {
+        0
+    }
+    (left, delay)
+}
+
+fn rate_left_delay(rate: view std.sync.Shared<std.sync.Mutex<Vec<u64>>>, now: u64) -> (u32, u64) {
+    std.sync.Shared.with_mutex(rate, { attempts => rate_stats(attempts.clone(), now) })
+}
+
+fn admit(rate: view std.sync.Shared<std.sync.Mutex<Vec<u64>>>, now: u64) fails { rr.Failure } {
+    let out: Option<u64> = std.sync.Shared.with_mutex(rate, { mut attempts =>
+        let (left, delay) = rate_stats(attempts.clone(), now)
+        if left == 0 {
+            .Some(delay)
+        } else {
+            let kept: Vec<u64> = []
+            for t in attempts {
+                if now >= t && now - t < 60_000_000_000 {
+                    kept.push(t)
+                }
+            }
+            attempts = kept
+            attempts.push(now)
+            .None
+        }
+    })
+    if out is .Some(delay) {
+        fail rr.Failure.Rate { ms: delay }
+    }
+}
+
+// --- Ticket -----------------------------------------------------------------
+
+fn parse_ticket(req: rr.httpx.Request) -> Option<Ticket> fails { rr.Failure } {
+    let vals = rr.httpx.header_all(req, "x-hk-ticket")
+    if vals.len() == 0 {
+        return .None
+    }
+    if vals.len() > 1 {
+        fail rr.Failure.Invalid
+    }
+    let value = vals[0].clone()
+    let dash = try {
+        value.find("-")?
+    } catch {
+        std.NotFound { .. } => fail rr.Failure.Invalid,
+    }
+    let epoch = value[..dash].clone()
+    let number = value[dash + 1..].clone()
+    let .Some(ordinal) = rr.parse_u32(number) else {
+        fail rr.Failure.Invalid
+    }
+    if epoch.len() != 32 || ordinal < 1 || ordinal > 256 || "${ordinal}" != number {
+        fail rr.Failure.Invalid
+    }
+    for i in 0..epoch.len() {
+        if !rr.ascii_hex_lower(epoch.byte(i)) {
+            fail rr.Failure.Invalid
+        }
+    }
+    .Some(Ticket { epoch, ordinal, value })
+}
+
+fn ticket_decision(t: Ticket, requests: u32, epoch: str, remaining: u32) -> rr.checker.Decision fails { rr.Failure } {
+    let expected = requests - remaining + 1
+    let same = t.epoch == epoch
+    if !policy.current(expected, t.ordinal, same) {
+        fail rr.Failure.Stale
+    }
+    rr.checker.ordinal(expected, t.ordinal, same, true)
+}
+
+// --- Catalog ----------------------------------------------------------------
+
+fn fetch_catalog(st: Lane) -> Option<Vec<u8>> needs { http.Client } {
+    let url = "${st.endpoint}/models"
+    let headers: [(str, str)] = [("cache-control", "no-cache")]
+    let .Some(resp) = rr.httpc.get(url, headers, 4000, rr.CATALOG_LIMIT) else {
+        return .None
+    }
+    if resp.status != 200 {
+        return .None
+    }
+    .Some(resp.body)
+}
+
+// --- Handlers ---------------------------------------------------------------
+
+fn authorized(st: Lane, req: rr.httpx.Request) -> bool {
+    let vals = rr.httpx.header_all(req, "authorization")
+    if vals.len() != 1 {
+        return false
+    }
+    let v = vals[0]
+    if !v.starts_with("Bearer ") {
+        return false
+    }
+    let token = v[7..]
+    let tb: [u8] = token
+    let kb: [u8] = st.config.client
+    rr.bytes_eq(tb, kb)
+}
+
+fn json_mime(req: rr.httpx.Request) -> bool {
+    let .Some(ct) = rr.httpx.header_first(req, "content-type") else {
+        return false
+    }
+    let semi = try {
+        ct.find(";")?
+    } catch {
+        std.NotFound { .. } => ct.len(),
+    }
+    let base = ct[..semi].trim()
+    std.text.eq_ignore_ascii_case(base, "application/json")
+}
+
+fn planning(mut st: Lane, remaining: u32, rate: view std.sync.Shared<std.sync.Mutex<Vec<u64>>>) -> std.json.Value needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.os.Libc } fails { rr.Failure } {
+    let now = std.sys.Clock.now()
+    let (left, delay) = rate_left_delay(rate, now)
+    let window_n = policy.horizon(remaining, left)
+    if st.checker is .Some(c) {
+        let ds: [rr.checker.Decision] = [rr.checker.window(remaining, left, window_n)]
+        if !rr.checker.verify(c, ds) {
+            fail rr.Failure.Checker
+        }
+    }
+    check_lease(mut st)?
+    let expires = lease_expires(st)
+    let o = std.json.object()
+    o.push("version", rr.wire.vu64(1))
+    o.push("epoch", rr.wire.vstr(st.epoch))
+    o.push("next", rr.wire.vu64((st.config.requests - remaining + 1).to_u64()))
+    o.push("remaining", rr.wire.vu64(remaining.to_u64()))
+    o.push("concurrency", rr.wire.vu64(1))
+    o.push("window", rr.wire.vu64(window_n.to_u64()))
+    o.push("rate_remaining", rr.wire.vu64(left.to_u64()))
+    o.push("rate_next_ms", rr.wire.vu64(delay))
+    o.push("rate_limit", rr.wire.vu64(rr.RPM.to_u64()))
+    if expires is .Some(e) {
+        o.push("lease_expires_at", rr.wire.vu64(e))
+    } else {
+        o.push("lease_expires_at", rr.wire.vnull())
+    }
+    o.push("rattle", rr.wire.vb(st.checker is .Some(_)))
+    rr.wire.vobj(move o)
+}
+
+fn models_handler(mut st: Lane, rate: view std.sync.Shared<std.sync.Mutex<Vec<u64>>>) -> rr.httpx.Response needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process, http.Client } fails { rr.Failure } {
+    check_lease(mut st)?
+    rr.ledger.preflight(mut st.ledger)?
+    let .Some(bytes) = fetch_catalog(st) else {
+        fail rr.Failure.Catalog
+    }
+    let .Some(quote) = rr.wire.quote(bytes, st.config.model) else {
+        fail rr.Failure.Price
+    }
+    check_lease(mut st)?
+    rr.ledger.preflight(mut st.ledger)?
+    let remaining = rr.ledger.remaining(st.ledger)
+    let hk = planning(mut st, remaining, rate)?
+    let root = std.json.object()
+    root.push("object", rr.wire.vstr("list"))
+    root.push("data", rr.wire.array_of([quote]))
+    root.push("hk", hk)
+    rr.httpx.json_response(200, rr.wire.vobj(move root).encode())
+}
+
+fn chat_handler(
+    mut st: Lane,
+    req: rr.httpx.Request,
+    ticket: Option<Ticket>,
+) -> rr.httpx.Response needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process, http.Client } fails { rr.Failure } {
+    if !json_mime(req) {
+        fail rr.Failure.Invalid
+    }
+    if req.body_too_large {
+        fail rr.Failure.TooLarge
+    }
+    let .Some(chat) = rr.wire.parse_checked_chat(req.body) else {
+        fail rr.Failure.Invalid
+    }
+    rr.ledger.preflight(mut st.ledger)?
+    let exact = rr.wire.chat_eligible(chat, st.config.model)
+    let tokens = chat.max_tokens
+    if !exact || tokens < 1 || tokens > 4096 {
+        fail rr.Failure.Invalid
+    }
+    let remaining = rr.ledger.remaining(st.ledger)
+    let ordinal: Option<rr.checker.Decision> = .None
+    if ticket is .Some(t) {
+        ordinal = .Some(ticket_decision(t, st.config.requests, st.epoch, remaining)?)
+    }
+    check_lease(mut st)?
+    let .Some(cat) = fetch_catalog(st) else {
+        fail rr.Failure.Catalog
+    }
+    let priced = rr.wire.quote(cat, st.config.model) is .Some(_)
+    let grant: Option<rr.lease.Grant> = .None
+    if st.lease is .Some(_) {
+        grant = lease_grant(mut st)
+        if grant is .None {
+            fail rr.Failure.Lease
+        }
+    }
+    check_lease(mut st)?
+    let fresh = ticket is .None || ordinal is .Some(_)
+    let leased = st.lease is .None || grant is .Some(_)
+    let flags: [bool; 5] = [exact, priced, st.ledger.halted, fresh, leased]
+    let (allowed, dispatch_dec) = rr.checker.dispatch(remaining, tokens, flags)
+    if st.checker is .Some(c) {
+        let ds: Vec<rr.checker.Decision> = []
+        if ordinal is .Some(o) {
+            ds.push(o)
+        }
+        if grant is .Some(g) {
+            ds.push(rr.checker.grant(g.now, g.expires_at, g.unchanged, true))
+        }
+        ds.push(dispatch_dec)
+        if allowed {
+            ds.push(rr.checker.journal(remaining, false, 'D'))
+        }
+        if !rr.checker.verify(c, ds) {
+            fail rr.Failure.Checker
+        }
+    }
+    check_lease(mut st)?
+    if !allowed {
+        fail rr.Failure.Price
+    }
+    rr.ledger.begin(mut st.ledger, tokens, exact, priced)?
+
+    let url = "${st.endpoint}/chat/completions"
+    let body = rr.wire.chat_outbound(chat, st.config.model).encode()
+    let authz = "Bearer ${st.config.provider}"
+    let headers: [(str, str)] = [("authorization", authz), ("cache-control", "no-store"), ("content-type", "application/json")]
+    let .Some(resp) = rr.httpc.post(url, body, headers, 60000, rr.ANSWER_LIMIT) else {
+        fail rr.Failure.Unverified
+    }
+    if resp.status != 200 {
+        fail rr.Failure.Unverified
+    }
+    let .Some(answer) = rr.wire.verified_answer(resp.body, st.config.model, tokens) else {
+        fail rr.Failure.Unverified
+    }
+    if st.checker is .Some(c) {
+        if answer.evidence is .Some(ev) {
+            let cost_b = std.bytes.of_str(ev.cost)
+            let .Some(rel) = rr.checker.release(cost_b, [ev.model_ok, ev.byok, ev.complete, ev.balanced]) else {
+                fail rr.Failure.Unverified
+            }
+            let u = rr.checker.usage(
+                [ev.prompt, ev.completion, ev.total, tokens.to_u64(), ev.cached, ev.reasoning],
+                ev.balanced,
+            )
+            let j = rr.checker.journal(remaining - 1, true, 'Z')
+            let ds: [rr.checker.Decision] = [u, rel, j]
+            if !rr.checker.verify(c, ds) {
+                fail rr.Failure.Unverified
+            }
+        } else {
+            fail rr.Failure.Unverified
+        }
+    }
+    let settled = rr.ledger.settle(mut st.ledger, answer.body)?
+    let r = rr.httpx.json_response(200, settled.encode())
+    rr.httpx.add_header(mut r, "x-hk-stage", "settled")
+    rr.httpx.add_header(mut r, "x-omniroute-provider", "openrouter")
+    rr.httpx.add_header(mut r, "x-omniroute-model", st.config.model)
+    rr.httpx.add_header(mut r, "x-omniroute-response-cost", "0")
+    rr.httpx.add_header(mut r, "x-omniroute-cache-hit", "false")
+    rr.httpx.add_header(mut r, "x-omniroute-cache", "miss")
+    r
+}
+
+fn route(mut st: Lane, req: rr.httpx.Request, ticket: Option<Ticket>, rate: view std.sync.Shared<std.sync.Mutex<Vec<u64>>>) -> rr.httpx.Response needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process, http.Client } fails { rr.Failure } {
+    if req.method == "GET" && req.path == "/v1/models" {
+        return models_handler(mut st, rate)?
+    }
+    if req.method == "POST" && req.path == "/v1/chat/completions" {
+        return chat_handler(mut st, req, ticket)?
+    }
+    rr.httpx.text_response(404, "not found")
+}
+
+fn handle_locked(mut st: Lane, req: rr.httpx.Request, rate: view std.sync.Shared<std.sync.Mutex<Vec<u64>>>) -> rr.httpx.Response needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process, http.Client } {
+    if !authorized(st, req) {
+        let r = rr.failure.response(rr.Failure.Denied)
+        rr.httpx.no_store(mut r)
+        return r
+    }
+    let method_ok = req.method == "GET" || req.method == "POST"
+    if req.query is .Some(_) || rr.httpx.has_header(req, "origin") || !method_ok {
+        let r = rr.failure.response(rr.Failure.Invalid)
+        rr.httpx.no_store(mut r)
+        return r
+    }
+    let parsed_ticket = try {
+        parse_ticket(req)?
+    } catch {
+        _ => {
+            let r = rr.failure.response(rr.Failure.Invalid)
+            rr.httpx.no_store(mut r)
+            return r
+        },
+    }
+    let now = std.sys.Clock.now()
+    let admitted = try {
+        admit(rate, now)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !admitted {
+        let (_, delay) = rate_left_delay(rate, now)
+        let r = rr.failure.response(rr.Failure.Rate { ms: delay })
+        if parsed_ticket is .Some(t) {
+            rr.httpx.add_header(mut r, "x-hk-ticket", t.value)
+        }
+        rr.httpx.no_store(mut r)
+        return r
+    }
+    let result = try {
+        route(mut st, req, parsed_ticket, rate)?
+    } catch {
+        f => rr.failure.response(f),
+    }
+    if parsed_ticket is .Some(t) {
+        rr.httpx.add_header(mut result, "x-hk-ticket", t.value)
+    }
+    rr.httpx.no_store(mut result)
+    result
+}
+
+fn handle_request(lane: std.sync.Shared<std.sync.Mutex<Lane>>, req: rr.httpx.Request, rate: view std.sync.Shared<std.sync.Mutex<Vec<u64>>>) -> rr.httpx.Response needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process, http.Client } {
+    let out = std.sync.Shared.try_with_mutex(lane, { mut st => handle_locked(mut st, req, rate) })
+    if out is .Some(resp) {
+        return resp
+    }
+    let r = rr.failure.response(rr.Failure.Busy)
+    rr.httpx.no_store(mut r)
+    r
+}
+
+// --- Threaded loopback server ----------------------------------------------
+
+pub struct WorkerArg {
+    pub listener: i32
+    pub lane: std.sync.Shared<std.sync.Mutex<Lane>>
+    pub rate: std.sync.Shared<std.sync.Mutex<Vec<u64>>>
+}
+
+fn handle_conn(raw: i32, lane: std.sync.Shared<std.sync.Mutex<Lane>>, rate: view std.sync.Shared<std.sync.Mutex<Vec<u64>>>) needs { std.sys.Net, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process, http.Client } {
+    let .Some(req) = rr.httpx.read_request(raw, rr.BODY_LIMIT) else {
+        let r = rr.httpx.text_response(400, "bad request")
+        let _ = rr.httpx.write_response(raw, r)
+        let fd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    let resp = handle_request(lane, req, rate)
+    let _ = rr.httpx.write_response(raw, resp)
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn worker_entry(move arg: WorkerArg) needs {
+    std.sys.Net,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Poll,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+    http.HostLookup,
+} {
+    let WorkerArg { listener, lane, rate } = arg
+    provide {
+        http.Client.Reactor(
+            http.ClientReactorConfig.default()
+                .with_allow_http(true)
+                .with_allow_private_ips(true),
+        )
+    } {
+        loop {
+            let lfd = std.os.from_raw(listener)
+            let accepted: Option<std.os.Fd> = try {
+                std.Option<std.os.Fd>.Some(std.sys.Net.accept(lfd)?)
+            } catch {
+                std.sys.IoError { .. } => std.Option<std.os.Fd>.None,
+            }
+            let _ = std.os.into_raw(move lfd)
+            let .Some(conn) = accepted else {
+                break
+            }
+            let craw = std.os.into_raw(move conn)
+            handle_conn(craw, lane, rate)
+        }
+    }
+    std.sync.Shared.release_mutex(lane)
+    std.sync.Shared.release_mutex(rate)
+}
+
+fn spawn_worker(listener: i32, move lane: std.sync.Shared<std.sync.Mutex<Lane>>, rate: view std.sync.Shared<std.sync.Mutex<Vec<u64>>>) -> Option<std.sys.Thread<()>> needs {
+    std.sys.Threads,
+    std.sys.Net,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Process,
+    http.Client,
+    std.sys.Poll,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+    http.HostLookup,
+    std.sys.Random,
+} {
+    let share_rate = std.sync.Shared.share(rate)
+    let arg = WorkerArg { listener, lane, rate: share_rate }
+    let res = std.sys.Thread.spawn(move arg, std.sys.Thread.Options {}, worker_entry)
+    match res {
+        .Ok(t) => .Some(move t),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = e
+            let _ = error
+            let WorkerArg { listener: _, lane, rate } = arg
+            std.sync.Shared.release_mutex(lane)
+            std.sync.Shared.release_mutex(rate)
+            .None
+        },
+    }
+}
+
+pub fn serve_listener(lane: std.sync.Shared<std.sync.Mutex<Lane>>, lraw: i32, rate: view std.sync.Shared<std.sync.Mutex<Vec<u64>>>) needs {
+    std.sys.Net,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Threads,
+    http.Client,
+    std.sys.Poll,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+    http.HostLookup,
+    std.sys.Random,
+} fails { rr.Err } {
+    let tasks: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    for _ in 0..15 {
+        let h = lane.share()
+        if spawn_worker(lraw, move h, rate) is .Some(t) {
+            tasks.push_linear(move t)
+        }
+    }
+    if Vec.len_linear(tasks) == 0 {
+        let h = lane.share()
+        if spawn_worker(lraw, move h, rate) is .Some(t) {
+            tasks.push_linear(move t)
+        }
+    }
+    if Vec.len_linear(tasks) == 0 {
+        tasks.drain_with { move t => std.sys.Thread.join(move t) }
+        fail rr.Err { msg: "listener failed" }
+    }
+    let n = Vec.len_linear(tasks)
+    for _ in 0..n {
+        let t = try {
+            tasks.pop_linear()?
+        } catch {
+            std.NotFound { .. } => break,
+        }
+        std.sys.Thread.join(move t)
+    }
+    tasks.drain_with { move t => std.sys.Thread.join(move t) }
+    fail rr.Err { msg: "listener failed" }
+}
+
+pub fn serve(lane: std.sync.Shared<std.sync.Mutex<Lane>>, port: u16) needs {
+    std.sys.Net,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Threads,
+    std.sys.Stdio,
+    http.Client,
+    std.sys.Poll,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+    http.HostLookup,
+    std.sys.Random,
+} fails { rr.Err } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    } catch {
+        std.sys.IoError { .. } => fail rr.Err { msg: "cannot bind loopback port" },
+    }
+    let lraw = std.os.into_raw(move listener)
+    std.sys.Stdio.eprintln("RattleRoute listening on http://127.0.0.1:$port/v1")
+    let rate = std.sync.Shared.new_mutex<Vec<u64>>([])
+    let failed: Option<rr.Err> = try {
+        serve_listener(lane, lraw, rate)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    std.sync.Shared.release_mutex(rate)
+    if failed is .Some(e) {
+        fail e
+    }
+}

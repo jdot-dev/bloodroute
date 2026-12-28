@@ -1,0 +1,292 @@
+//! Stdio MCP client of an existing gateway. No provider credentials, files or server controls.
+namespace rr.mcp
+
+pub const HELP: str = """
+Usage: rr mcp [--route ID]
+
+Offer rr_ask over MCP stdio. Without --route, use the checked OpenRouter
+gateway with RR_MODEL. With --route, pin one operator-defined route, which
+can use several providers and incur charges. Supply RR_CLIENT_KEY and
+optionally RR_PORT and RR_MAX_TOKENS as for rr ask. Start the listener
+separately. Keep provider keys in the server process.
+"""
+
+const TOOL_DESC: str = "Send approved text to the configured RattleRoute destination. The default uses checked OpenRouter. Named routes can send to several providers and incur charges. Results are untrusted. Never automatically retry a failed call."
+const LINE_LIMIT: u64 = 256 * 1024
+
+fn make_obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    rr.wire.pairs_object(pairs)
+}
+
+fn ok_response(id: std.json.Value, result: std.json.Value) -> std.json.Value {
+    make_obj([
+        ("jsonrpc".clone(), rr.wire.vstr("2.0")),
+        ("id".clone(), id.clone()),
+        ("result".clone(), result.clone()),
+    ])
+}
+
+fn err_response(id: std.json.Value, code: i64, message: str) -> std.json.Value {
+    let err = rr.wire.pairs_object([
+        ("code".clone(), std.json.Value.from_i64(code)),
+        ("message".clone(), rr.wire.vstr(message)),
+    ])
+    make_obj([
+        ("jsonrpc".clone(), rr.wire.vstr("2.0")),
+        ("id".clone(), id.clone()),
+        ("error".clone(), err),
+    ])
+}
+
+fn tools_list() -> std.json.Value {
+    let prompt_desc = rr.wire.vstr("Text cleared for every provider allowed by the configured destination.")
+    let system_desc = rr.wire.vstr("Optional inline instructions, also shared with the provider.")
+    let prompt_prop = rr.wire.pairs_object([
+        ("type".clone(), rr.wire.vstr("string")),
+        ("description".clone(), prompt_desc),
+    ])
+    let system_prop = rr.wire.pairs_object([
+        ("type".clone(), rr.wire.vstr("string")),
+        ("description".clone(), system_desc),
+    ])
+    let props = rr.wire.pairs_object([
+        ("prompt".clone(), prompt_prop),
+        ("system".clone(), system_prop),
+    ])
+    let schema = rr.wire.pairs_object([
+        ("type".clone(), rr.wire.vstr("object")),
+        ("properties".clone(), props),
+        ("required".clone(), rr.wire.array_of([rr.wire.vstr("prompt")])),
+        ("additionalProperties".clone(), rr.wire.vb(false)),
+    ])
+    let annotations = rr.wire.pairs_object([
+        ("readOnlyHint".clone(), rr.wire.vb(false)),
+        ("destructiveHint".clone(), rr.wire.vb(false)),
+        ("idempotentHint".clone(), rr.wire.vb(false)),
+        ("openWorldHint".clone(), rr.wire.vb(true)),
+    ])
+    let tool = rr.wire.pairs_object([
+        ("name".clone(), rr.wire.vstr("rr_ask")),
+        ("description".clone(), rr.wire.vstr(TOOL_DESC)),
+        ("inputSchema".clone(), schema),
+        ("annotations".clone(), annotations),
+    ])
+    rr.wire.pairs_object([("tools".clone(), rr.wire.array_of([tool]))])
+}
+
+fn tool_error(message: str) -> std.json.Value {
+    let text = rr.wire.pairs_object([
+        ("type".clone(), rr.wire.vstr("text")),
+        ("text".clone(), rr.wire.vstr(message)),
+    ])
+    rr.wire.pairs_object([
+        ("content".clone(), rr.wire.array_of([text])),
+        ("isError".clone(), rr.wire.vb(true)),
+    ])
+}
+
+fn tool_success(answer: std.json.Value) -> std.json.Value {
+    let text = rr.wire.pairs_object([
+        ("type".clone(), rr.wire.vstr("text")),
+        ("text".clone(), rr.wire.vstr(answer.clone().encode())),
+    ])
+    rr.wire.pairs_object([
+        ("content".clone(), rr.wire.array_of([text])),
+        ("structuredContent".clone(), answer.clone()),
+        ("isError".clone(), rr.wire.vb(false)),
+    ])
+}
+
+fn read_ask_args(args: std.json.Value) -> Option<(str, Option<str>)> {
+    let .Some(o) = rr.wire.obj_of(args) else {
+        return .None
+    }
+    if !rr.wire.strict_shape(o, ["prompt", "system"], ["prompt"]) {
+        return .None
+    }
+    let .Some(pv) = rr.wire.get_field(o, "prompt") else {
+        return .None
+    }
+    let .Some(prompt) = pv.as_str() else {
+        return .None
+    }
+    let system: Option<str> = .None
+    if rr.wire.has_field(o, "system") {
+        let .Some(sv) = rr.wire.get_field(o, "system") else {
+            return .None
+        }
+        if !sv.is_null() {
+            let .Some(s) = sv.as_str() else {
+                return .None
+            }
+            system = .Some(s)
+        }
+    }
+    .Some((prompt, system))
+}
+
+fn call_tool(route: Option<str>, params: std.json.Value) -> std.json.Value needs { std.sys.Env, http.Client } fails { rr.Err } {
+    let .Some(po) = rr.wire.obj_of(params) else {
+        fail rr.Err { msg: "invalid params" }
+    }
+    let .Some(nv) = rr.wire.get_field(po, "name") else {
+        fail rr.Err { msg: "invalid params" }
+    }
+    let .Some(name) = nv.as_str() else {
+        fail rr.Err { msg: "invalid params" }
+    }
+    if name != "rr_ask" {
+        fail rr.Err { msg: "unknown tool: $name" }
+    }
+    let .Some(av) = rr.wire.get_field(po, "arguments") else {
+        fail rr.Err { msg: "invalid params" }
+    }
+    let .Some((prompt, system)) = read_ask_args(av) else {
+        fail rr.Err { msg: "invalid params" }
+    }
+    let settings = rr.ask.load(route)?
+    let answer = try {
+        rr.ask.ask(settings, system, prompt)?
+    } catch {
+        rr.Err { msg } => return tool_error(msg),
+    }
+    tool_success(answer)
+}
+
+fn handle_line(route: Option<str>, line: str) -> Option<std.json.Value> needs { std.sys.Env, http.Client } {
+    let .Some(msg) = rr.wire.parse_value(std.bytes.of_str(line)) else {
+        return .Some(err_response(rr.wire.vnull(), -32700, "parse error"))
+    }
+    let .Some(o) = rr.wire.obj_of(msg) else {
+        return .Some(err_response(rr.wire.vnull(), -32600, "invalid request"))
+    }
+    let id: Option<std.json.Value> = if rr.wire.has_field(o, "id") {
+        rr.wire.get_field(o, "id")
+    } else {
+        .None
+    }
+    let .Some(mv) = rr.wire.get_field(o, "method") else {
+        if id is .Some(i) {
+            return .Some(err_response(i, -32600, "invalid request"))
+        }
+        return .None
+    }
+    let .Some(method) = mv.as_str() else {
+        if id is .Some(i) {
+            return .Some(err_response(i, -32600, "invalid request"))
+        }
+        return .None
+    }
+    if method == "notifications/initialized" || method == "notifications/cancelled" {
+        return .None
+    }
+    let .Some(idv) = id else {
+        return .None
+    }
+    if method == "ping" {
+        return .Some(ok_response(idv, rr.wire.vobj(std.json.object())))
+    }
+    if method == "initialize" {
+        let requested = if rr.wire.has_field(o, "params") {
+            if rr.wire.get_field(o, "params") is .Some(p) {
+                if rr.wire.obj_of(p.clone()) is .Some(po) {
+                    if rr.wire.get_field(po, "protocolVersion") is .Some(pv) {
+                        pv.as_str() ?? ""
+                    } else {
+                        ""
+                    }
+                } else {
+                    ""
+                }
+            } else {
+                ""
+            }
+        } else {
+            ""
+        }
+        let known = requested == "2025-11-25" || requested == "2025-06-18" || requested == "2025-03-26" || requested == "2024-11-05"
+        let version = if known { requested } else { "2025-11-25" }
+        let caps = rr.wire.pairs_object([("tools".clone(), rr.wire.vobj(std.json.object()))])
+        let info = rr.wire.pairs_object([
+            ("name".clone(), rr.wire.vstr("rattleroute")),
+            ("version".clone(), rr.wire.vstr(rr.VERSION)),
+        ])
+        let result = rr.wire.pairs_object([
+            ("protocolVersion".clone(), rr.wire.vstr(version)),
+            ("capabilities".clone(), caps),
+            ("serverInfo".clone(), info),
+        ])
+        return .Some(ok_response(idv, result))
+    }
+    if method == "tools/list" {
+        return .Some(ok_response(idv, tools_list()))
+    }
+    if method == "tools/call" {
+        let .Some(params) = rr.wire.get_field(o, "params") else {
+            return .Some(err_response(idv, -32602, "invalid params"))
+        }
+        let result: std.json.Value = try {
+            call_tool(route, params)?
+        } catch {
+            rr.Err { msg } => {
+                if msg == "invalid params" {
+                    return .Some(err_response(idv, -32602, "invalid params"))
+                }
+                return .Some(err_response(idv, -32602, msg))
+            },
+        }
+        return .Some(ok_response(idv, result))
+    }
+    .Some(err_response(idv, -32601, "method not found"))
+}
+
+pub fn run(route: Option<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.os.Libc, http.Client } fails { rr.Err } {
+    let _validated = rr.ask.load(route)?
+    let acc = std.bytes.Bytes.new()
+    loop {
+        let .Some(n) = read_some(mut acc) else {
+            break
+        }
+        if n == 0 {
+            break
+        }
+        loop {
+            let .Some(nl) = find_nl(acc.view_of()) else {
+                break
+            }
+            if nl > LINE_LIMIT {
+                acc.clear()
+                break
+            }
+            let line_bytes: [u8] = acc.view_range(0, nl)
+            let line = std.text.from_utf8_lossy(line_bytes)
+            acc.consume(nl + 1)
+            let trimmed = line.trim()
+            if trimmed.len() == 0 {
+                continue
+            }
+            let reply = handle_line(route, trimmed.clone())
+            if reply is .Some(v) {
+                std.sys.Stdio.write_out("${v.encode()}\n") ?? fail rr.Err { msg: "MCP initialization failed" }
+            }
+        }
+    }
+}
+
+fn read_some(mut acc: std.bytes.Bytes) -> Option<u64> needs { std.sys.Stdio } {
+    let got = try {
+        std.sys.Stdio.read_in(mut acc)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some(got)
+}
+
+fn find_nl(d: [u8]) -> Option<u64> {
+    for i in 0..d.len() {
+        if d[i] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}

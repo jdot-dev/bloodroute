@@ -264,6 +264,144 @@ test "route state journals pending attempts and refuses replacement" {
     }
 }
 
+fn strategy_manifest(strategy: str) -> Option<rr.routes_config.Manifest> {
+    let a = "{\"port\":20139,\"state\":\"/tmp/rr-state\",\"accounts\":["
+    let acc = "{\"id\":\"a\",\"api\":\"local\",\"base_url\":\"http://127.0.0.1:9876/v1\",\"daily\":10,\"rpm\":10},"
+    let b = "{\"id\":\"b\",\"api\":\"local\",\"base_url\":\"http://127.0.0.1:9876/v1\",\"daily\":10,\"rpm\":10},"
+    let c = "{\"id\":\"c\",\"api\":\"local\",\"base_url\":\"http://127.0.0.1:9876/v1\",\"daily\":10,\"rpm\":10}],"
+    let r = "\"routes\":[{\"id\":\"chat\",\"access\":\"local\",\"strategy\":\"$strategy\",\"targets\":["
+    let ta = "{\"account\":\"a\",\"model\":\"m\",\"max_tokens\":16,\"cost\":9,\"weight\":1},"
+    let tb = "{\"account\":\"b\",\"model\":\"m\",\"max_tokens\":16,\"cost\":2,\"weight\":2},"
+    let tc = "{\"account\":\"c\",\"model\":\"m\",\"max_tokens\":16,\"cost\":5,\"weight\":3}]}]}"
+    let text = "${a}${acc}${b}${c}${r}${ta}${tb}${tc}"
+    rr.routes_config.parse_manifest(std.bytes.of_str(text))
+}
+
+fn usage_with(latency: u64, last: u64, streak: u64) -> rr.routes_state.Usage {
+    let u = rr.routes_state.empty_usage()
+    u.latency_ms = latency
+    u.last = last
+    u.failure_streak = streak
+    u
+}
+
+fn routing_data(a: rr.routes_state.Usage, b: rr.routes_state.Usage, c: rr.routes_state.Usage, sequence: u64) -> rr.routes_state.Snapshot {
+    let data = rr.routes_state.empty_snapshot()
+    data.sequence = sequence
+    data.accounts.insert("a", rr.routes_state.clone_usage(a))
+    data.accounts.insert("b", rr.routes_state.clone_usage(b))
+    data.accounts.insert("c", rr.routes_state.clone_usage(c))
+    data
+}
+
+fn first_account(rows: Vec<rr.routes_plan.Candidate>) -> str {
+    for c in rows {
+        if c.blocked is .None {
+            return c.account.id.clone()
+        }
+    }
+    "".clone()
+}
+
+fn pick_strategy(m: rr.routes_config.Manifest, data: rr.routes_state.Snapshot) -> str needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let route = rr.routes_config.clone_route(m.routes[0])
+    let rows = rr.routes_plan.candidates(m, data, 100, true, route, rr.routes_plan.default_needs(), [])
+    first_account(rows)
+}
+
+test "cost health and weighted strategies route predictably" {
+    provide { std.sys.Host, std.os.Libc } {
+        let data = routing_data(usage_with(20, 1, 0), usage_with(300, 2, 0), usage_with(5, 3, 0), 0)
+        let .Some(mc) = strategy_manifest("cost") else {
+            assert false
+            return
+        }
+        assert pick_strategy(mc, data) == "b"
+        let data_health = routing_data(usage_with(20, 1, 2), usage_with(300, 2, 1), usage_with(5, 3, 0), 0)
+        let .Some(mh) = strategy_manifest("health") else {
+            assert false
+            return
+        }
+        assert pick_strategy(mh, data_health) == "c"
+        let data_health2 = routing_data(usage_with(20, 1, 2), usage_with(300, 2, 1), usage_with(5, 3, 4), 0)
+        let .Some(mh2) = strategy_manifest("health") else {
+            assert false
+            return
+        }
+        assert pick_strategy(mh2, data_health2) == "b"
+        let expected: [str; 6] = ["a", "b", "b", "c", "c", "c"]
+        for seq in 0..6 {
+            let .Some(mw) = strategy_manifest("weighted") else {
+                assert false
+                return
+            }
+            let picked = pick_strategy(mw, routing_data(usage_with(0, 0, 0), usage_with(0, 0, 0), usage_with(0, 0, 0), seq))
+            assert picked == expected[seq]
+        }
+        // Validation rejects out-of-range cost and weight.
+        assert strategy_manifest("cost") is .Some(_)
+        let too_costly = "{\"port\":20139,\"state\":\"/tmp/rr-state\",\"accounts\":[{\"id\":\"a\",\"api\":\"local\",\"base_url\":\"http://127.0.0.1:9876/v1\",\"daily\":10,\"rpm\":10}],\"routes\":[{\"id\":\"chat\",\"access\":\"local\",\"targets\":[{\"account\":\"a\",\"model\":\"m\",\"max_tokens\":16,\"cost\":1000001}]}]}"
+        let .Some(mbad) = rr.routes_config.parse_manifest(std.bytes.of_str(too_costly)) else {
+            assert false
+            return
+        }
+        let rejected = try {
+            rr.routes_config.validate(mbad)?
+            false
+        } catch {
+            rr.Err { .. } => true
+        }
+        assert rejected
+    }
+}
+
+fn failure_streak_scenario(dir: str) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Process } fails { rr.Err } {
+    let path = "$dir/streak"
+    let text = "{\"port\":20139,\"state\":\"/tmp/rr-state\",\"accounts\":[{\"id\":\"a\",\"api\":\"local\",\"base_url\":\"http://127.0.0.1:9876/v1\",\"daily\":10,\"rpm\":10}],\"routes\":[{\"id\":\"chat\",\"access\":\"local\",\"targets\":[{\"account\":\"a\",\"model\":\"m\",\"max_tokens\":16}]}]}"
+    let .Some(m) = rr.routes_config.parse_manifest(std.bytes.of_str(text)) else {
+        return false
+    }
+    let .Some(account) = rr.routes_config.account_of(m, "a") else {
+        return false
+    }
+    rr.routes_state.init(path)?
+    let st = rr.routes_state.open(path)?
+    let at = rr.routes_state.now()?
+    let p1 = rr.routes_state.reserve(mut st, rr.routes_config.clone_account(account), at, .None)?
+    rr.routes_state.finish(mut st, "a", p1.id, rr.routes_state.Outcome.Refused { reason: "connect_failed".clone(), delay: 0 })?
+    assert rr.routes_state.usage_copy(st, "a").failure_streak == 1
+    let p2 = rr.routes_state.reserve(mut st, rr.routes_config.clone_account(account), at, .None)?
+    rr.routes_state.finish(mut st, "a", p2.id, rr.routes_state.Outcome.Refused { reason: "invalid_upstream_request".clone(), delay: 0 })?
+    assert rr.routes_state.usage_copy(st, "a").failure_streak == 1
+    let p3 = rr.routes_state.reserve(mut st, rr.routes_config.clone_account(account), at, .None)?
+    rr.routes_state.finish(mut st, "a", p3.id, rr.routes_state.Outcome.Done { ms: 4, tokens: .None })?
+    assert rr.routes_state.usage_copy(st, "a").failure_streak == 0
+    rr.routes_state.close_store(move st)
+    true
+}
+
+test "failure streak tracks refusals and resets on success" {
+    provide { std.sys.Host, std.os.Libc } {
+        let made: Option<std.test.TempDir> = try {
+            std.Option<std.test.TempDir>.Some(std.test.TempDir.with_prefix("rr-streak")?)
+        } catch {
+            std.sys.IoError { .. } => std.Option<std.test.TempDir>.None,
+        }
+        let .Some(t) = made else {
+            assert false
+            return
+        }
+        let ok = try {
+            failure_streak_scenario(std.test.TempDir.path(t))?
+            true
+        } catch {
+            rr.Err { .. } => false,
+        }
+        std.test.TempDir.close_quiet(move t)
+        assert ok
+    }
+}
+
 test "checked replies require a complete zero-cost receipt" {
     let good = rr.wire.verified_reply(std.bytes.of_str(CHECKED_OK), "vendor/m:free", 16)
     let bad = rr.wire.verified_reply(std.bytes.of_str(CHECKED_PAID), "vendor/m:free", 16)

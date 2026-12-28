@@ -118,8 +118,19 @@ The optional `expected_model` checks the reported ID on each answer or stream ev
 - An account has one active attempt at a time across all aliases. Set `daily` to 1–1,000,000 attempts per UTC day and `rpm` to 1–600 per rolling 60 seconds. Every dispatch consumes one attempt, including failures. These limits are local to this state file. Use provider-side controls for spending and account-wide usage.
 - Each route has an `id`, `access` and ordered `targets`. A target specifies `account`, `model` and `max_tokens` from 1 to 65,536. Checked targets allow at most 4,096. Optional `max_input_bytes` applies to the encoded incoming JSON, up to 128 KiB. It is a byte limit, independent of a model's token context.
 - Each target must explicitly enable `stream` and `tools` when supported. Set `completion_tokens` to send the output limit as `max_completion_tokens`. These three switches default to false and are unavailable on checked and Anthropic targets.
-- Lower `priority` wins, starting at zero. At equal priority, `balanced` selects the least recently attempted account. Set the route's `strategy` to `latency` to try unseen accounts first and then favor lower smoothed completion times. Ties use recency and manifest order. Selection uses recorded account history, including other aliases.
-- `max_attempts` defaults to one. Raise it to at most four within the target count to permit fallback to a **different account** after a definite refusal. An eligible fallback receives the same prompt. A missing key, expired lease, unsupported capability, cooldown or exhausted budget skips a target before dispatch.
+- Lower `priority` wins, starting at zero. Within the lowest eligible priority tier, `strategy` picks the target order. Selection uses recorded account history, including other aliases.
+
+| Strategy | Order within a priority tier |
+| --- | --- |
+| `balanced` (default) | Least recently attempted account |
+| `latency` | Lower smoothed completion time, then recency; unseen accounts have zero latency |
+| `cost` | Lower target `cost`, then latency, then recency |
+| `health` | Lower target/account `failure_streak`, then latency, then recency |
+| `weighted` | Deterministic weighted rotation by target `weight` over the durable attempt sequence |
+
+- Target `cost` is an operator-defined relative integer from 0 to 1,000,000 (default 0). Lower wins; it does not inspect provider invoices. Target `weight` is 1 to 1000 (default 1) and applies to `weighted` routes; higher weights receive proportionally more fresh attempts.
+- `failure_streak` increments on definite provider failures (connection, rate, auth and checked gateway refusals) and resets to zero on a completed response. Prompt validation rejections and lease closure do not increment it. Inspect the current value in `GET /v1/routes` or `rr routes explain`.
+- `max_attempts` defaults to one. Raise it to at most four within the target count to permit failover to a **different account** after a definite refusal or connection failure. An eligible fallback receives the same prompt and is ranked by the same strategy. A missing key, expired lease, unsupported capability, cooldown, failing health or exhausted budget skips a target before dispatch; never replay a POST after a timeout or missing completion marker.
 - Account `lease` optionally points to a private JSON file containing `revision` and Unix `expires_at` in seconds. Expiry or a detected change closes that grant until restart. The optional [Rattle checker](../rattle/README.md) can veto budget allocation, window and lease decisions. Network handling, target ranking and persistence run in Rust.
 
 The manifest allows 128 accounts, 2,048 routes, 128 targets per route and 4,096 targets in total. Route and account IDs use 1–64 ASCII letters, digits, dots, hyphens or underscores and start with a letter or digit. Use absolute paths. The manifest, state and leases each require a single regular file with mode `0600` in a canonical directory with mode `0700`, under the same owner.

@@ -6,6 +6,7 @@ pub struct Candidate {
     pub target: rr.routes_config.Target
     pub blocked: Option<str>
     pub speed: u64
+    pub failure_streak: u64
     pub last: u64
 }
 
@@ -15,11 +16,24 @@ pub fn clone_candidate(c: Candidate) -> Candidate {
         target: rr.routes_config.clone_target(c.target),
         blocked: if c.blocked is .Some(x) { .Some(x.clone()) } else { .None },
         speed: c.speed,
+        failure_streak: c.failure_streak,
         last: c.last,
     }
 }
 
-fn cmp_candidate(a: Candidate, b: Candidate) -> std.Ordering {
+fn cmp_u64(a: u64, b: u64) -> std.Ordering {
+    if a < b { std.Ordering.Less }
+    else if a > b { std.Ordering.Greater }
+    else { std.Ordering.Equal }
+}
+
+fn cmp_u32(a: u32, b: u32) -> std.Ordering {
+    if a < b { std.Ordering.Less }
+    else if a > b { std.Ordering.Greater }
+    else { std.Ordering.Equal }
+}
+
+fn cmp_candidate(a: Candidate, b: Candidate, strategy: rr.routes_config.Strategy) -> std.Ordering {
     let ab = a.blocked is .Some(_)
     let bb = b.blocked is .Some(_)
     if ab != bb {
@@ -28,13 +42,80 @@ fn cmp_candidate(a: Candidate, b: Candidate) -> std.Ordering {
     if a.target.priority != b.target.priority {
         return if a.target.priority < b.target.priority { std.Ordering.Less } else { std.Ordering.Greater }
     }
-    if a.speed != b.speed {
-        return if a.speed < b.speed { std.Ordering.Less } else { std.Ordering.Greater }
+    match strategy {
+        .Balanced | .Weighted => cmp_u64(a.last, b.last),
+        .Latency => {
+            let s = cmp_u64(a.speed, b.speed)
+            if s != std.Ordering.Equal { s } else { cmp_u64(a.last, b.last) }
+        },
+        .Cost => {
+            let c = cmp_u32(a.target.cost, b.target.cost)
+            if c != std.Ordering.Equal { c } else {
+                let s = cmp_u64(a.speed, b.speed)
+                if s != std.Ordering.Equal { s } else { cmp_u64(a.last, b.last) }
+            }
+        },
+        .Health => {
+            let h = cmp_u64(a.failure_streak, b.failure_streak)
+            if h != std.Ordering.Equal { h } else {
+                let s = cmp_u64(a.speed, b.speed)
+                if s != std.Ordering.Equal { s } else { cmp_u64(a.last, b.last) }
+            }
+        },
     }
-    if a.last != b.last {
-        return if a.last < b.last { std.Ordering.Less } else { std.Ordering.Greater }
+}
+
+/// Returns the candidates with one eligible target from the highest-priority
+/// tier moved to the front by deterministic weighted scheduling.
+fn weighted_first(rows: Vec<Candidate>, seed: u64) -> Vec<Candidate> {
+    let first: Option<u64> = .None
+    for i in 0..rows.len() {
+        let c = clone_candidate(rows[i])
+        if c.blocked is .None {
+            first = .Some(i)
+            break
+        }
     }
-    std.Ordering.Equal
+    let .Some(fi) = first else {
+        let copy: Vec<Candidate> = []
+        for i in 0..rows.len() {
+            copy.push(clone_candidate(rows[i]))
+        }
+        return copy
+    }
+    let fc = clone_candidate(rows[fi])
+    let priority = fc.target.priority
+    let total: u64 = 0
+    for i in 0..rows.len() {
+        let c = clone_candidate(rows[i])
+        if c.blocked is .None && c.target.priority == priority {
+            total += c.target.weight.to_u64()
+        }
+    }
+    let chosen: Option<u64> = .None
+    if total > 0 {
+        let slot = seed % total
+        for i in 0..rows.len() {
+            let c = clone_candidate(rows[i])
+            if c.blocked is .None && c.target.priority == priority {
+                let w = c.target.weight.to_u64()
+                if slot < w {
+                    chosen = .Some(i)
+                    break
+                }
+                slot = slot - w
+            }
+        }
+    }
+    let target = if chosen is .Some(ci) { ci } else { fi }
+    let out: Vec<Candidate> = []
+    out.push(clone_candidate(rows[target]))
+    for i in 0..rows.len() {
+        if i != target {
+            out.push(clone_candidate(rows[i]))
+        }
+    }
+    out
 }
 
 fn lookup_usage(data: rr.routes_state.Snapshot, account: str) -> rr.routes_state.Usage {
@@ -82,16 +163,19 @@ pub fn candidates(
                 blocked = rr.routes_state.blocked(u, account, at, live)
             }
         }
-        let speed: u64 = if route.strategy is .Latency { u.latency_ms } else { 0 }
         rows.push(Candidate {
             account,
             target,
             blocked,
-            speed,
+            speed: u.latency_ms,
+            failure_streak: u.failure_streak,
             last: u.last,
         })
     }
-    rows.sort_by { a, b => cmp_candidate(a, b) }
+    rows.sort_by { a, b => cmp_candidate(a, b, route.strategy) }
+    if route.strategy is .Weighted {
+        return weighted_first(rows, data.sequence)
+    }
     rows
 }
 
@@ -120,6 +204,8 @@ pub fn inspect(
         }
         o.push("model", rr.wire.vstr(c.target.model))
         o.push("priority", rr.wire.vu64(c.target.priority.to_u64()))
+        o.push("cost", rr.wire.vu64(c.target.cost.to_u64()))
+        o.push("weight", rr.wire.vu64(c.target.weight.to_u64()))
         if c.blocked is .Some(b) {
             o.push("blocked", rr.wire.vstr(b))
         } else {
@@ -137,6 +223,7 @@ pub fn inspect(
         o.push("last_outcome", rr.wire.vstr(u.last_outcome))
         o.push("latency_ms", rr.wire.vu64(u.latency_ms))
         o.push("completed", rr.wire.vu64(u.completed))
+        o.push("failure_streak", rr.wire.vu64(u.failure_streak))
         o.push("usage_reports", rr.wire.vu64(u.usage_reports))
         o.push("prompt_tokens", rr.wire.vu64(u.prompt_tokens))
         o.push("completion_tokens", rr.wire.vu64(u.completion_tokens))

@@ -40,11 +40,17 @@ pub(super) struct Usage {
     pub last_outcome: String,
     pub latency_ms: u64,
     pub completed: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub failure_streak: u64,
     pub usage_reports: u64,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     #[serde(skip)]
     live: Weak<()>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl Usage {
@@ -272,6 +278,7 @@ impl Store {
                     u.latency_ms.saturating_mul(3).saturating_add(ms.max(1)) / 4
                 };
                 u.completed = u.completed.saturating_add(1);
+                u.failure_streak = 0;
                 if let Some((input, output)) = tokens {
                     u.usage_reports = u.usage_reports.saturating_add(1);
                     u.prompt_tokens = u.prompt_tokens.saturating_add(input);
@@ -281,6 +288,9 @@ impl Store {
             }
             Outcome::Refused { reason, delay } => {
                 u.cooldown_until = at.saturating_add(delay);
+                if !matches!(reason, "invalid_upstream_request" | "lease_closed") {
+                    u.failure_streak = u.failure_streak.saturating_add(1);
+                }
                 reason
             }
             Outcome::Reviewed => "reviewed",

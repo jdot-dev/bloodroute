@@ -37,6 +37,9 @@ pub(super) enum Strategy {
     #[default]
     Balanced,
     Latency,
+    Cost,
+    Health,
+    Weighted,
 }
 
 #[derive(Deserialize)]
@@ -109,6 +112,12 @@ pub(super) struct Target {
     pub max_input_bytes: Option<usize>,
     #[serde(default)]
     pub priority: u16,
+    /// Relative per-request cost in operator-defined units; lower wins.
+    #[serde(default)]
+    pub cost: u32,
+    /// Relative traffic share for `weighted` routes.
+    #[serde(default = "default_weight")]
+    pub weight: u32,
     #[serde(default)]
     pub tools: bool,
     #[serde(default)]
@@ -116,6 +125,10 @@ pub(super) struct Target {
     /// Some chat endpoints require max_completion_tokens.
     #[serde(default)]
     pub completion_tokens: bool,
+}
+
+fn default_weight() -> u32 {
+    1
 }
 
 #[derive(Deserialize)]
@@ -251,6 +264,8 @@ impl Manifest {
                         .as_deref()
                         .is_some_and(|id| a.api == Api::Checked || !valid_model(id))
                     || !(1..=65536).contains(&t.max_tokens)
+                    || t.cost > 1_000_000
+                    || !(1..=1000).contains(&t.weight)
                     || t.max_input_bytes
                         .is_some_and(|n| !(1..=BODY_LIMIT).contains(&n))
                     || (a.api == Api::Checked

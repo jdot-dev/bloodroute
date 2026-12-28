@@ -15,6 +15,7 @@ pub struct Usage {
     pub last_outcome: str
     pub latency_ms: u64
     pub completed: u64
+    pub failure_streak: u64
     pub usage_reports: u64
     pub prompt_tokens: u64
     pub completion_tokens: u64
@@ -31,6 +32,7 @@ pub fn empty_usage() -> Usage {
         last_outcome: "",
         latency_ms: 0,
         completed: 0,
+        failure_streak: 0,
         usage_reports: 0,
         prompt_tokens: 0,
         completion_tokens: 0,
@@ -48,6 +50,7 @@ pub fn clone_usage(u: Usage) -> Usage {
         last_outcome: u.last_outcome.clone(),
         latency_ms: u.latency_ms,
         completed: u.completed,
+        failure_streak: u.failure_streak,
         usage_reports: u.usage_reports,
         prompt_tokens: u.prompt_tokens,
         completion_tokens: u.completion_tokens,
@@ -145,6 +148,9 @@ fn usage_value(u: Usage) -> std.json.Value {
     o.push("last_outcome", rr.wire.vstr(u.last_outcome))
     o.push("latency_ms", rr.wire.vu64(u.latency_ms))
     o.push("completed", rr.wire.vu64(u.completed))
+    if u.failure_streak > 0 {
+        o.push("failure_streak", rr.wire.vu64(u.failure_streak))
+    }
     o.push("usage_reports", rr.wire.vu64(u.usage_reports))
     o.push("prompt_tokens", rr.wire.vu64(u.prompt_tokens))
     o.push("completion_tokens", rr.wire.vu64(u.completion_tokens))
@@ -201,6 +207,7 @@ fn parse_usage(v: std.json.Value) -> Option<Usage> {
             "last_outcome",
             "latency_ms",
             "completed",
+            "failure_streak",
             "usage_reports",
             "prompt_tokens",
             "completion_tokens",
@@ -237,6 +244,9 @@ fn parse_usage(v: std.json.Value) -> Option<Usage> {
     let last_outcome = rr.wire.get_field(o.clone(), "last_outcome")?.as_str()?
     let latency_ms = rr.wire.get_field(o.clone(), "latency_ms")?.as_u64()?
     let completed = rr.wire.get_field(o.clone(), "completed")?.as_u64()?
+    let failure_streak = if rr.wire.has_field(o.clone(), "failure_streak") {
+        rr.wire.get_field(o.clone(), "failure_streak")?.as_u64()?
+    } else { 0 }
     let usage_reports = rr.wire.get_field(o.clone(), "usage_reports")?.as_u64()?
     let prompt_tokens = rr.wire.get_field(o.clone(), "prompt_tokens")?.as_u64()?
     let completion_tokens = rr.wire.get_field(o, "completion_tokens")?.as_u64()?
@@ -250,6 +260,7 @@ fn parse_usage(v: std.json.Value) -> Option<Usage> {
         last_outcome,
         latency_ms,
         completed,
+        failure_streak,
         usage_reports,
         prompt_tokens,
         completion_tokens,
@@ -549,6 +560,7 @@ pub fn finish(mut st: Store, account: str, id: u64, outcome: Outcome) needs { st
                 sat_u64_mul3(mut_u.latency_ms.saturating_add(step)) / 4
             }
             mut_u.completed = sat_u64_add(mut_u.completed, 1)
+            mut_u.failure_streak = 0
             if tokens is .Some(t) {
                 mut_u.usage_reports = sat_u64_add(mut_u.usage_reports, 1)
                 mut_u.prompt_tokens = sat_u64_add(mut_u.prompt_tokens, t.0)
@@ -558,6 +570,9 @@ pub fn finish(mut st: Store, account: str, id: u64, outcome: Outcome) needs { st
         },
         .Refused { reason, delay } => {
             mut_u.cooldown_until = sat_u64_add(at, delay)
+            if reason != "invalid_upstream_request" && reason != "lease_closed" {
+                mut_u.failure_streak = sat_u64_add(mut_u.failure_streak, 1)
+            }
             mut_u.last_outcome = reason.clone()
         },
         .Reviewed => {

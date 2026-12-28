@@ -4,18 +4,18 @@
 
 > formerly RattleRoute
 
-**one model name for a chat client. stakeholder-grade control over where its prompts go.**
+**one model name for a chat client. actual provider routing: cost, health, latency, weights, failover.**
 
-BloodRoute is a loopback inference gateway written in Rust, with a Blood/Synergy port under `blood/`. your operator keeps a route local, selects among cloud accounts, or requires a checked zero-cost OpenRouter receipt. every attempt reaches disk before the request leaves. if a provider accepts a request and the gateway dies, the unfinished attempt survives the restart. no surprises, no unapproved spend, no awkward follow-up meeting.
+BloodRoute is a local LLM router written in Rust, with a Blood/Synergy port under `blood/`. your operator keeps a route local, selects among cloud accounts, or requires a checked zero-cost OpenRouter receipt. every attempt reaches disk before the request leaves. if a provider accepts a request and the gateway dies, the unfinished attempt survives the restart. no surprises, no unapproved spend, no awkward follow-up meeting.
 
 | strategic objective | onboarding path |
 | --- | --- |
-| route by model capabilities, remaining requests or latency | [named routes](docs/routing.md) with `rr routes serve` |
+| route by priority, cost, health, latency or weights, with bounded failover | [named routes](docs/routing.md) with `rr routes serve` |
 | issue a pinned Sonnet or Haiku alias to clients | [Claude routes](docs/routing.md#pin-a-claude-route) with `rr routes example STATE --claude` |
 | verify an exact OpenRouter model, price and receipt | [checked gateway](docs/operations.md) with `rr serve` |
 | issue an HK swarm a shared checked allowance | [HK walkthrough](docs/hk.md) with `rr serve` or `rr serve-pool` |
 
-named routes support OpenAI-style Chat Completions and buffered Anthropic Messages. the [endpoint presets](src/routes/providers.rs) include links to vendor documentation. a preset supplies an address and protocol. your account determines access, pricing and model availability.
+named routes support OpenAI-style Chat Completions and buffered Anthropic Messages. choose `balanced`, `latency`, `cost`, `health` or `weighted` per alias, with per-target `priority`, relative `cost` and `weight`, recorded health streaks and bounded `max_attempts` failover. the [endpoint presets](src/routes/providers.rs) include links to vendor documentation. a preset supplies an address and protocol. your account determines access, pricing and model availability.
 
 ## try a crash recovery offline
 

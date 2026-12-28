@@ -59,18 +59,27 @@ pub fn parse_access(s: str) -> Option<Access> {
 pub enum Strategy {
     Balanced
     Latency
+    Cost
+    Health
+    Weighted
 }
 
 pub fn strategy_name(s: Strategy) -> str {
     match s {
         .Balanced => "balanced",
         .Latency => "latency",
+        .Cost => "cost",
+        .Health => "health",
+        .Weighted => "weighted",
     }
 }
 
 pub fn parse_strategy(s: str) -> Option<Strategy> {
     if s == "balanced" { .Some(.Balanced) }
     else if s == "latency" { .Some(.Latency) }
+    else if s == "cost" { .Some(.Cost) }
+    else if s == "health" { .Some(.Health) }
+    else if s == "weighted" { .Some(.Weighted) }
     else { .None }
 }
 
@@ -101,6 +110,8 @@ pub struct Target {
     pub max_tokens: u32
     pub max_input_bytes: Option<u64>
     pub priority: u16
+    pub cost: u32
+    pub weight: u32
     pub tools: bool
     pub stream: bool
     pub completion_tokens: bool
@@ -275,7 +286,7 @@ fn parse_target(v: std.json.Value) -> Option<Target> {
     let o = rr.wire.obj_of(v)?
     if !rr.wire.strict_shape(
         o,
-        ["account", "model", "expected_model", "max_tokens", "max_input_bytes", "priority", "tools", "stream", "completion_tokens"],
+        ["account", "model", "expected_model", "max_tokens", "max_input_bytes", "priority", "cost", "weight", "tools", "stream", "completion_tokens"],
         ["account", "model", "max_tokens"],
     ) {
         return .None
@@ -296,10 +307,22 @@ fn parse_target(v: std.json.Value) -> Option<Target> {
         if n > std.u16.MAX { return .None }
         n.to_u16()
     } else { 0 }
+    let cost: u32 = if rr.wire.has_field(o.clone(), "cost") {
+        let cv = rr.wire.get_field(o.clone(), "cost")?
+        let n = cv.as_u64()?
+        if n > std.u32.MAX { return .None }
+        n.to_u32()
+    } else { 0 }
+    let weight: u32 = if rr.wire.has_field(o.clone(), "weight") {
+        let wv = rr.wire.get_field(o.clone(), "weight")?
+        let n = wv.as_u64()?
+        if n > std.u32.MAX { return .None }
+        n.to_u32()
+    } else { 1 }
     let tools = if rr.wire.has_field(o.clone(), "tools") { rr.wire.get_field(o.clone(), "tools")?.as_bool()? } else { false }
     let stream = if rr.wire.has_field(o.clone(), "stream") { rr.wire.get_field(o.clone(), "stream")?.as_bool()? } else { false }
     let completion_tokens = if rr.wire.has_field(o.clone(), "completion_tokens") { rr.wire.get_field(o, "completion_tokens")?.as_bool()? } else { false }
-    .Some(Target { account, model, expected_model, max_tokens, max_input_bytes, priority, tools, stream, completion_tokens })
+    .Some(Target { account, model, expected_model, max_tokens, max_input_bytes, priority, cost, weight, tools, stream, completion_tokens })
 }
 
 fn parse_route(v: std.json.Value) -> Option<Route> {
@@ -527,6 +550,8 @@ pub fn validate(m: Manifest) fails { rr.Err } {
                 || !rr.valid_route_model(t.model)
                 || exp_bad
                 || t.max_tokens < 1 || t.max_tokens > 65536
+                || t.cost > 1_000_000
+                || t.weight < 1 || t.weight > 1000
                 || input_bad
                 || checked_bad
                 || flags_bad
@@ -575,6 +600,8 @@ pub fn clone_target(t: Target) -> Target {
         max_tokens: t.max_tokens,
         max_input_bytes: if t.max_input_bytes is .Some(x) { .Some(x) } else { .None },
         priority: t.priority,
+        cost: t.cost,
+        weight: t.weight,
         tools: t.tools,
         stream: t.stream,
         completion_tokens: t.completion_tokens,

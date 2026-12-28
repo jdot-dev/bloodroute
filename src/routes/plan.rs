@@ -20,6 +20,38 @@ pub(super) struct Plan<'a, 'state> {
     pub allow_unpriced: bool,
 }
 
+/// Moves one eligible target from the highest-priority tier to its front using
+/// deterministic weighted scheduling over durable sequence numbers.
+fn weighted_first(rows: &mut [Candidate], seed: u64) {
+    let Some(first) = rows.iter().position(|c| c.blocked.is_none()) else {
+        return;
+    };
+    let priority = rows[first].target.priority;
+    let mut total = 0u64;
+    for c in rows
+        .iter()
+        .filter(|c| c.blocked.is_none() && c.target.priority == priority)
+    {
+        total = total.saturating_add(c.target.weight as u64);
+    }
+    if total == 0 {
+        return;
+    }
+    let mut slot = seed % total;
+    let mut chosen = first;
+    for (i, c) in rows.iter().enumerate() {
+        if c.blocked.is_none() && c.target.priority == priority {
+            let w = c.target.weight as u64;
+            if slot < w {
+                chosen = i;
+                break;
+            }
+            slot -= w;
+        }
+    }
+    rows.swap(first, chosen);
+}
+
 impl<'a> Plan<'a, '_> {
     pub fn candidates(&self, route: &'a Route, need: Needs) -> Vec<Candidate<'a>> {
         let mut rows: Vec<_> = route
@@ -43,14 +75,39 @@ impl<'a> Plan<'a, '_> {
                 }
             })
             .collect();
-        rows.sort_by_key(|c| {
-            let u = self.data.usage(&c.account.id);
-            let speed = match route.strategy {
-                Strategy::Balanced => 0,
-                Strategy::Latency => u.latency_ms,
-            };
-            (c.blocked.is_some(), c.target.priority, speed, u.last)
+        rows.sort_by(|a, b| {
+            let ua = self.data.usage(&a.account.id);
+            let ub = self.data.usage(&b.account.id);
+            let blocked = a.blocked.is_some().cmp(&b.blocked.is_some());
+            if blocked != std::cmp::Ordering::Equal {
+                return blocked;
+            }
+            let priority = a.target.priority.cmp(&b.target.priority);
+            if priority != std::cmp::Ordering::Equal {
+                return priority;
+            }
+            match route.strategy {
+                Strategy::Balanced | Strategy::Weighted => ua.last.cmp(&ub.last),
+                Strategy::Latency => ua
+                    .latency_ms
+                    .cmp(&ub.latency_ms)
+                    .then(ua.last.cmp(&ub.last)),
+                Strategy::Cost => a
+                    .target
+                    .cost
+                    .cmp(&b.target.cost)
+                    .then(ua.latency_ms.cmp(&ub.latency_ms))
+                    .then(ua.last.cmp(&ub.last)),
+                Strategy::Health => ua
+                    .failure_streak
+                    .cmp(&ub.failure_streak)
+                    .then(ua.latency_ms.cmp(&ub.latency_ms))
+                    .then(ua.last.cmp(&ub.last)),
+            }
         });
+        if route.strategy == Strategy::Weighted {
+            weighted_first(&mut rows, self.data.sequence);
+        }
         rows
     }
 
@@ -62,9 +119,11 @@ impl<'a> Plan<'a, '_> {
             let u = self.data.usage(&a.id);
             let (daily, minute) = u.remaining(a, self.at);
             let mut candidate = json!({"account":a.id,"api":a.api,"provider":a.provider,"model":c.target.model,
-                "priority":c.target.priority,"blocked":c.blocked,"daily_left":daily,"minute_left":minute,
+                "priority":c.target.priority,"cost":c.target.cost,"weight":c.target.weight,
+                "blocked":c.blocked,"daily_left":daily,"minute_left":minute,
                 "cooldown_seconds":u.cooldown_until.saturating_sub(self.at),"pending":u.pending,
                 "last_outcome":u.last_outcome,"latency_ms":u.latency_ms,"completed":u.completed,
+                "failure_streak":u.failure_streak,
                 "usage_reports":u.usage_reports,"prompt_tokens":u.prompt_tokens,"completion_tokens":u.completion_tokens,
                 "stream":c.target.stream,"tools":c.target.tools,"max_tokens":c.target.max_tokens,
                 "max_input_bytes":c.target.max_input_bytes.unwrap_or(crate::BODY_LIMIT)});

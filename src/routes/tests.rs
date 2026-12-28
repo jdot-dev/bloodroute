@@ -210,6 +210,124 @@ fn priority_then_fairness_or_latency_and_quota_windows() {
 }
 
 #[test]
+fn cost_health_and_weighted_strategies_route_predictably() {
+    let mut m = config();
+    let pick = |m: &Manifest, d: &Snapshot| {
+        let plan = Plan {
+            manifest: m,
+            data: d,
+            at: 100,
+            allow_unpriced: true,
+        };
+        plan.inspect(&m.routes[0], Needs::default())["selected"]["account"].clone()
+    };
+    let mut d = Snapshot::default();
+    for (id, latency, last) in [("a", 20, 1), ("b", 300, 2), ("c", 5, 3)] {
+        let u = d.accounts.entry(id.into()).or_default();
+        u.latency_ms = latency;
+        u.last = last;
+    }
+    m.routes[0].strategy = Strategy::Cost;
+    m.routes[0].targets[0].cost = 9;
+    m.routes[0].targets[1].cost = 2;
+    m.routes[0].targets[2].cost = 5;
+    assert_eq!(pick(&m, &d), "b");
+    let view = Plan {
+        manifest: &m,
+        data: &d,
+        at: 100,
+        allow_unpriced: true,
+    }
+    .inspect(&m.routes[0], Needs::default());
+    assert_eq!(view["candidates"][0]["cost"], 2);
+    assert_eq!(view["candidates"][0]["weight"], 1);
+    assert_eq!(view["candidates"][0]["failure_streak"], 0);
+
+    m.routes[0].strategy = Strategy::Health;
+    d.accounts.get_mut("a").unwrap().failure_streak = 2;
+    d.accounts.get_mut("b").unwrap().failure_streak = 1;
+    d.accounts.get_mut("c").unwrap().failure_streak = 0;
+    assert_eq!(pick(&m, &d), "c");
+    d.accounts.get_mut("c").unwrap().failure_streak = 4;
+    assert_eq!(pick(&m, &d), "b");
+    d.accounts.get_mut("b").unwrap().failure_streak = 4;
+    assert_eq!(pick(&m, &d), "a");
+
+    m.routes[0].strategy = Strategy::Weighted;
+    m.routes[0].targets[0].weight = 1;
+    m.routes[0].targets[1].weight = 2;
+    m.routes[0].targets[2].weight = 3;
+    for (id, u) in d.accounts.iter_mut() {
+        u.failure_streak = 0;
+        u.last = 0;
+        u.latency_ms = 0;
+        let _ = id;
+    }
+    let mut picks = Vec::new();
+    for seq in 0..6 {
+        d.sequence = seq;
+        picks.push(pick(&m, &d).as_str().unwrap().to_owned());
+    }
+    assert_eq!(picks, vec!["a", "b", "b", "c", "c", "c"]);
+
+    for (field, value) in [
+        ("cost", json!(1_000_001)),
+        ("weight", json!(0)),
+        ("weight", json!(1001)),
+    ] {
+        let mut bad = manifest();
+        bad["routes"][0]["targets"][0][field] = value;
+        assert!(invalid(bad), "{field}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failure_streak_tracks_refusals_and_resets_on_success() {
+    let mut m = config();
+    m.accounts[0].daily = 20;
+    m.accounts[0].rpm = 10;
+    let dir = folder();
+    let path = dir.path().join("streak");
+    Store::init(&path).unwrap();
+    let mut s = Store::open(&path).unwrap();
+    let a = &m.accounts[0];
+    let p = s.reserve(a, now().unwrap(), None).await.unwrap();
+    s.finish(
+        "a",
+        p.id,
+        Outcome::Refused {
+            reason: "connect_failed",
+            delay: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(s.data.usage("a").failure_streak, 1);
+    let p = s.reserve(a, now().unwrap(), None).await.unwrap();
+    s.finish(
+        "a",
+        p.id,
+        Outcome::Refused {
+            reason: "invalid_upstream_request",
+            delay: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(s.data.usage("a").failure_streak, 1);
+    let p = s.reserve(a, now().unwrap(), None).await.unwrap();
+    s.finish(
+        "a",
+        p.id,
+        Outcome::Done {
+            ms: 4,
+            tokens: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(s.data.usage("a").failure_streak, 0);
+}
+
+#[test]
 fn translate_system_usage_and_stop_reason_without_exposing_thinking() {
     let m = config();
     let t = &m.routes[0].targets[0];

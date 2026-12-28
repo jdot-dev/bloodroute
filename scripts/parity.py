@@ -5,9 +5,11 @@ Usage:
   python3 scripts/parity.py --rust target/release/rr --blood blood/rr
 
 The harness drives both binaries against local mock upstreams and reports the
-first semantic difference per scenario. Dynamic fields (ports, timestamps,
-latency and timing breakdowns) are normalized; protocol fields, status codes,
-headers, route state and MCP responses are compared.
+first semantic difference per scenario. Scenarios cover CLI/ledger, named
+routes, ask, MCP protocol/concurrency and in-flight stdin EOF, crash and
+cut-stream recovery, and serve-pool HTTP/restart behavior. Dynamic fields
+(ports, timestamps, latency and timing breakdowns) are normalized; protocol
+fields, status codes, headers, route state and MCP responses are compared.
 
 Exit status is non-zero if any scenario differs.
 """
@@ -82,19 +84,24 @@ def clean_text(text, root, port):
 class Upstream(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     disable_nagle_algorithm = True
+    hold_started = None
+    hold_release = None
 
     def log_message(self, *args):
         pass
 
     def send_json(self, status, obj, extra=None):
         body = json.dumps(obj, separators=(",", ":")).encode()
-        self.send_response(status)
-        self.send_header("content-type", "application/json")
-        self.send_header("content-length", str(len(body)))
-        for key, value in (extra or {}).items():
-            self.send_header(key, value)
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            for key, value in (extra or {}).items():
+                self.send_header(key, value)
+            self.end_headers()
+            self.wfile.write(body)
+        except OSError:
+            pass
 
     def do_GET(self):
         if self.path.endswith("/models"):
@@ -116,6 +123,90 @@ class Upstream(BaseHTTPRequestHandler):
         except Exception:
             pass
         account = "b" if self.path.startswith("/b/") else "a"
+        model = request.get("model", "vendor/model:free")
+        if prompt == "hold":
+            if type(self).hold_started is not None:
+                type(self).hold_started.set()
+            if type(self).hold_release is not None:
+                type(self).hold_release.wait(timeout=15)
+        if prompt == "hold-stream" and request.get("stream"):
+            try:
+                self.send_response(200)
+                self.send_header("content-type", "text/event-stream")
+                self.send_header("cache-control", "no-cache")
+                self.send_header("connection", "close")
+                self.end_headers()
+                first = {
+                    "id": "upstream-stream",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"role": "assistant", "content": "partial-"},
+                            "finish_reason": None,
+                        }
+                    ],
+                }
+                self.wfile.write(
+                    b"data: " + json.dumps(first, separators=(",", ":")).encode() + b"\n\n"
+                )
+                self.wfile.flush()
+                if type(self).hold_started is not None:
+                    type(self).hold_started.set()
+                if type(self).hold_release is not None:
+                    type(self).hold_release.wait(timeout=15)
+                last = {
+                    "id": "upstream-stream",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"content": "rest"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                }
+                self.wfile.write(
+                    b"data: " + json.dumps(last, separators=(",", ":")).encode() + b"\n\n"
+                )
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                self.connection.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            return
+        if prompt == "cut-stream" and request.get("stream"):
+            try:
+                self.send_response(200)
+                self.send_header("content-type", "text/event-stream")
+                self.send_header("cache-control", "no-cache")
+                self.send_header("connection", "close")
+                self.end_headers()
+                first = {
+                    "id": "upstream-stream",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"role": "assistant", "content": "partial-"},
+                            "finish_reason": None,
+                        }
+                    ],
+                }
+                self.wfile.write(
+                    b"data: " + json.dumps(first, separators=(",", ":")).encode() + b"\n\n"
+                )
+                self.wfile.flush()
+                self.connection.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            return
         if account == "a" and "trigger-fallback" in prompt:
             self.send_json(429, {"error": {"message": "rate limited"}})
             return
@@ -124,7 +215,6 @@ class Upstream(BaseHTTPRequestHandler):
         if "trigger-400" in prompt:
             self.send_json(400, {"error": {"message": "bad request"}})
             return
-        model = request.get("model", "vendor/model:free")
         if request.get("stream"):
             self.send_response(200)
             self.send_header("content-type", "text/event-stream")
@@ -203,6 +293,21 @@ def free_port():
     port = sock.getsockname()[1]
     sock.close()
     return port
+
+
+def read_line_timeout(stream, timeout=5.0):
+    deadline = time.time() + timeout
+    while True:
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            return None
+        ready, _, _ = select.select([stream], [], [], remaining)
+        if not ready:
+            return None
+        line = stream.readline()
+        if line == "":
+            return None
+        return line.rstrip("\n")
 
 
 def run(binary, args, env=None, stdin=""):
@@ -934,7 +1039,44 @@ def observe_mcp(binary):
             "fast": elapsed < 1.2,
             "response": norm_mcp_result(third) if third else None,
         }
+
+        # EOF while a call is held upstream: finish the in-flight call, write
+        # its response, then exit cleanly without accepting new work.
+        started = threading.Event()
+        release = threading.Event()
+        Upstream.hold_started = started
+        Upstream.hold_release = release
+        mcp.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 24,
+                "method": "tools/call",
+                "params": {"name": "rr_ask", "arguments": {"prompt": "hold"}},
+            }
+        )
+        started_ok = started.wait(timeout=3.0)
+        mcp.proc.stdin.close()
+        time.sleep(0.2)
+        alive_while_held = mcp.proc.poll() is None
+        release.set()
+        eof_value = mcp.read_line(timeout=5.0)
+        try:
+            eof_exit = mcp.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            mcp.proc.kill()
+            mcp.proc.wait()
+            eof_exit = None
+        obs["eof_inflight"] = {
+            "started": started_ok,
+            "alive_while_held": alive_while_held,
+            "response": norm_mcp_result(eof_value) if eof_value else None,
+            "exit_code": eof_exit,
+        }
     finally:
+        if Upstream.hold_release is not None:
+            Upstream.hold_release.set()
+        Upstream.hold_started = None
+        Upstream.hold_release = None
         if mcp is not None:
             mcp.close()
         if server is not None:
@@ -949,10 +1091,245 @@ def observe_mcp(binary):
     return obs
 
 
+def observe_recovery(binary):
+    obs = {}
+    roots = []
+    procs = []
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+
+    def setup(prefix):
+        root = tempfile.mkdtemp(prefix=prefix)
+        os.chmod(root, 0o700)
+        roots.append(root)
+        port = free_port()
+        manifest = {
+            "port": port,
+            "state": root + "/state",
+            "accounts": [
+                {
+                    "id": "box",
+                    "api": "local",
+                    "base_url": f"http://127.0.0.1:{upstream.server_address[1]}/a/v1",
+                    "daily": 4,
+                    "rpm": 600,
+                }
+            ],
+            "routes": [
+                {
+                    "id": "work",
+                    "access": "unpriced",
+                    "max_attempts": 1,
+                    "targets": [
+                        {
+                            "account": "box",
+                            "model": "vendor/model:free",
+                            "max_tokens": 4096,
+                            "stream": True,
+                        }
+                    ],
+                }
+            ],
+        }
+        manifest_path = root + "/routes.json"
+        with open(manifest_path, "w") as fh:
+            json.dump(manifest, fh)
+        os.chmod(manifest_path, 0o600)
+        env = {"PATH": os.environ.get("PATH", ""), "RR_CLIENT_KEY": CLIENT_KEY}
+        subprocess.run(
+            [binary, "routes", "init", manifest_path],
+            env=env,
+            capture_output=True,
+            check=True,
+        )
+        return root, port, manifest_path, env
+
+    def start(manifest_path, env):
+        proc = subprocess.Popen(
+            [binary, "routes", "serve", manifest_path, "--allow-unpriced"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        procs.append(proc)
+        line = read_line_timeout(proc.stderr, timeout=5.0)
+        return proc, line
+
+    def cli(args, env, root):
+        r = run(binary, args, env=env)
+        out = clean_text(r.stdout, root, None)
+        if r.returncode == 0:
+            try:
+                out = replace_root(norm_json(json.loads(r.stdout)), root)
+            except Exception:
+                pass
+        return {
+            "rc": r.returncode,
+            "stdout": out,
+            "stderr": clean_text(r.stderr, root, None),
+        }
+
+    def chat(port, prompt, stream=False):
+        return http_req(
+            port,
+            "POST",
+            "/v1/chat/completions",
+            body={
+                "model": "work",
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": 16,
+                "stream": stream,
+            },
+            headers={
+                "authorization": "Bearer " + CLIENT_KEY,
+                "content-type": "application/json",
+            },
+        )
+
+    try:
+        # Crash while a buffered request is held upstream.
+        root, port, manifest_path, env = setup("rr-parity-crash-")
+        proc, line = start(manifest_path, env)
+        obs["crash_ready"] = clean_text(line or "", root, port)
+        initial = chat(port, "hello")
+        obs["crash_initial"] = normalize_http(initial, root, port)
+
+        started = threading.Event()
+        release = threading.Event()
+        Upstream.hold_started = started
+        Upstream.hold_release = release
+        result = {}
+
+        def held_request():
+            try:
+                result["response"] = chat(port, "hold")
+            except Exception as exc:
+                result["failure"] = type(exc).__name__
+
+        thread = threading.Thread(target=held_request, daemon=True)
+        thread.start()
+        obs["crash_started"] = started.wait(timeout=3.0)
+        proc.kill()
+        proc.wait(timeout=5)
+        release.set()
+        thread.join(timeout=5.0)
+        if "response" in result:
+            obs["crash_client"] = normalize_http(result["response"], root, port)
+        else:
+            obs["crash_client"] = {"failed": True}
+        obs["crash_explain"] = cli(
+            ["routes", "explain", manifest_path, "work", "--allow-unpriced"], env, root
+        )
+        obs["crash_ack_wrong"] = cli(
+            ["routes", "ack", manifest_path, "box", "1"], env, root
+        )
+        obs["crash_ack"] = cli(["routes", "ack", manifest_path, "box", "2"], env, root)
+        obs["crash_explain_acked"] = cli(
+            ["routes", "explain", manifest_path, "work", "--allow-unpriced"], env, root
+        )
+        proc, line = start(manifest_path, env)
+        obs["crash_restart_ready"] = clean_text(line or "", root, port)
+        restart_reply = chat(port, "hello")
+        obs["crash_restart_chat"] = normalize_http(restart_reply, root, port)
+        proc.terminate()
+        proc.wait(timeout=5)
+        procs.remove(proc)
+        obs["crash_final_explain"] = cli(
+            ["routes", "explain", manifest_path, "work", "--allow-unpriced"], env, root
+        )
+
+        # Upstream interruption mid-stream leaves the debit pending for review.
+        root2, port2, manifest_path2, env2 = setup("rr-parity-cut-")
+        proc2, line2 = start(manifest_path2, env2)
+        obs["cut_ready"] = clean_text(line2 or "", root2, port2)
+        try:
+            cut = chat(port2, "cut-stream", stream=True)
+            obs["cut_client"] = normalize_http(cut, root2, port2)
+        except Exception as exc:
+            obs["cut_client"] = {"failure": type(exc).__name__}
+        obs["cut_explain"] = cli(
+            ["routes", "explain", manifest_path2, "work", "--allow-unpriced"], env2, root2
+        )
+        proc2.terminate()
+        proc2.wait(timeout=5)
+        procs.remove(proc2)
+        obs["cut_ack"] = cli(["routes", "ack", manifest_path2, "box", "1"], env2, root2)
+        obs["cut_explain_acked"] = cli(
+            ["routes", "explain", manifest_path2, "work", "--allow-unpriced"], env2, root2
+        )
+        proc2, line2 = start(manifest_path2, env2)
+        obs["cut_restart_ready"] = clean_text(line2 or "", root2, port2)
+        cut_reply = chat(port2, "hello")
+        obs["cut_restart_chat"] = normalize_http(cut_reply, root2, port2)
+        proc2.terminate()
+        proc2.wait(timeout=5)
+        procs.remove(proc2)
+        obs["cut_final_explain"] = cli(
+            ["routes", "explain", manifest_path2, "work", "--allow-unpriced"], env2, root2
+        )
+    finally:
+        if Upstream.hold_release is not None:
+            Upstream.hold_release.set()
+        Upstream.hold_started = None
+        Upstream.hold_release = None
+        for proc in list(procs):
+            if proc.poll() is None:
+                proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+        upstream.shutdown()
+        upstream.server_close()
+        for root in roots:
+            shutil.rmtree(root, ignore_errors=True)
+    return obs
+
+
 def observe_pool(binary):
     obs = {}
     root = tempfile.mkdtemp(prefix="rr-parity-pool-")
     os.chmod(root, 0o700)
+    proc = None
+
+    def status_obs():
+        r = run(binary, ["pool-status", manifest_path])
+        if r.returncode == 0:
+            body = replace_root(norm_json(json.loads(r.stdout)), root)
+            for lane in body.get("lanes", []):
+                lane["port"] = "<PORT>"
+                for key in ("ledger", "lease"):
+                    if key in lane:
+                        lane[key] = clean_text(str(lane[key]), root, None)
+            return {"rc": 0, "stdout": body, "stderr": clean_text(r.stderr, root, None)}
+        return {
+            "rc": r.returncode,
+            "stdout": clean_text(r.stdout, root, None),
+            "stderr": clean_text(r.stderr, root, None),
+        }
+
+    def start_pool(env):
+        return subprocess.Popen(
+            [binary, "serve-pool", manifest_path],
+            env={"PATH": os.environ.get("PATH", ""), **env},
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+
+    def record_http(name, method, path, port, key, body=None, extra=None):
+        headers = {"authorization": "Bearer " + key}
+        if extra:
+            headers.update(extra)
+        try:
+            result = http_req(port, method, path, body=body, headers=headers)
+            obs[name] = normalize_http(result, root, port)
+        except Exception as exc:
+            obs[name] = {"failure": type(exc).__name__}
+
     try:
         lanes = []
         for idx in range(2):
@@ -985,28 +1362,120 @@ def observe_pool(binary):
         with open(manifest_path, "w") as fh:
             json.dump({"limit": 5, "lanes": lanes}, fh)
         os.chmod(manifest_path, 0o600)
-        r = run(binary, ["pool-status", manifest_path])
-        if r.returncode == 0:
-            body = norm_json(json.loads(r.stdout))
-            for lane in body.get("lanes", []):
-                lane["port"] = "<PORT>"
-                for key in ("ledger", "lease"):
-                    if key in lane:
-                        lane[key] = clean_text(str(lane[key]), root, None)
-            obs["pool_status"] = {"rc": 0, "stdout": body, "stderr": clean_text(r.stderr, root, None)}
-        else:
-            obs["pool_status"] = {
-                "rc": r.returncode,
-                "stdout": clean_text(r.stdout, root, None),
-                "stderr": clean_text(r.stderr, root, None),
-            }
+        obs["pool_status"] = status_obs()
         r = run(binary, ["pool-status", root + "/missing.json"])
         obs["pool_missing"] = {
             "rc": r.returncode,
             "stdout": clean_text(r.stdout, root, None),
             "stderr": clean_text(r.stderr, root, None),
         }
+
+        client0 = "lane-zero-" + "0" * 32
+        client1 = "lane-one-" + "1" * 32
+        serve_env = {
+            "RR_0_CLIENT": client0,
+            "RR_1_CLIENT": client1,
+            "RR_OPENROUTER_KEY": PROVIDER_KEY,
+        }
+        missing_env = dict(serve_env)
+        missing_env.pop("RR_1_CLIENT")
+        r = run(binary, ["serve-pool", manifest_path], env=missing_env)
+        obs["serve_missing_key"] = {
+            "rc": r.returncode,
+            "stdout": clean_text(r.stdout, root, None),
+            "stderr": clean_text(r.stderr, root, None),
+        }
+
+        holder = socket.socket()
+        holder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        holder.bind(("127.0.0.1", lanes[1]["port"]))
+        holder.listen(1)
+        try:
+            r = run(binary, ["serve-pool", manifest_path], env=serve_env)
+        finally:
+            holder.close()
+        obs["serve_bind_failure"] = {
+            "rc": r.returncode,
+            "stdout": clean_text(r.stdout, root, None),
+            "stderr": clean_text(r.stderr, root, None),
+        }
+        obs["pool_status_after_bind_failure"] = status_obs()
+
+        proc = start_pool(serve_env)
+        line = read_line_timeout(proc.stderr, timeout=5.0)
+        obs["serve_line"] = clean_text(line or "", root, None)
+        r = run(binary, ["pool-status", manifest_path])
+        obs["pool_status_live"] = {
+            "rc": r.returncode,
+            "stdout": clean_text(r.stdout, root, None),
+            "stderr": clean_text(r.stderr, root, None),
+        }
+
+        os.remove(lanes[0]["lease"])
+        record_http("http_cross_key", "GET", "/v1/models", lanes[0]["port"], client1)
+        record_http("http_lease_closed", "GET", "/v1/models", lanes[0]["port"], client0)
+        record_http("http_query", "GET", "/v1/models?refresh=1", lanes[1]["port"], client1)
+        record_http(
+            "http_origin",
+            "GET",
+            "/v1/models",
+            lanes[1]["port"],
+            client1,
+            extra={"origin": "http://example.test"},
+        )
+        record_http(
+            "http_bad_json",
+            "POST",
+            "/v1/chat/completions",
+            lanes[1]["port"],
+            client1,
+            body=b"{",
+            extra={"content-type": "application/json"},
+        )
+        record_http(
+            "http_bad_mime",
+            "POST",
+            "/v1/chat/completions",
+            lanes[1]["port"],
+            client1,
+            body=b"{}",
+            extra={"content-type": "text/plain"},
+        )
+        record_http("http_wrong_method", "DELETE", "/v1/models", lanes[1]["port"], client1)
+        record_http("http_unknown_path", "GET", "/nope", lanes[1]["port"], client1)
+        record_http("http_unknown_path_bad_key", "GET", "/nope", lanes[1]["port"], "x" * 40)
+
+        proc.kill()
+        proc.wait(timeout=5)
+        proc = None
+        obs["pool_status_after_kill"] = status_obs()
+        with open(lanes[0]["lease"], "w") as fh:
+            json.dump({"revision": "one", "expires_at": 4102444800}, fh)
+        os.chmod(lanes[0]["lease"], 0o600)
+        obs["pool_status_after_restore"] = status_obs()
+
+        proc = start_pool(serve_env)
+        line = read_line_timeout(proc.stderr, timeout=5.0)
+        obs["restart_line"] = clean_text(line or "", root, None)
+        record_http("http_restart_cross_key", "GET", "/v1/models", lanes[0]["port"], client1)
+        record_http(
+            "http_restart_query",
+            "GET",
+            "/v1/models?a=1",
+            lanes[1]["port"],
+            client1,
+        )
+        proc.kill()
+        proc.wait(timeout=5)
+        proc = None
+        obs["pool_status_after_second_kill"] = status_obs()
     finally:
+        if proc is not None:
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except Exception:
+                pass
         shutil.rmtree(root, ignore_errors=True)
     return obs
 
@@ -1055,6 +1524,7 @@ def main():
         ("routes", observe_routes),
         ("ask", observe_ask),
         ("mcp", observe_mcp),
+        ("recovery", observe_recovery),
         ("pool", observe_pool),
     ]
     failed = 0

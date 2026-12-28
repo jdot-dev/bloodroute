@@ -452,6 +452,11 @@ fn handle_locked(mut st: Lane, req: rr.httpx.Request, rate: view std.sync.Shared
 }
 
 fn handle_request(lane: std.sync.Shared<std.sync.Mutex<Lane>>, req: rr.httpx.Request, rate: view std.sync.Shared<std.sync.Mutex<Vec<u64>>>) -> rr.httpx.Response needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process, http.Client } {
+    if req.path != "/v1/models" && req.path != "/v1/chat/completions" {
+        let r = rr.httpx.Response { status: 404, headers: [], body: [] }
+        rr.httpx.no_store(mut r)
+        return r
+    }
     let out = std.sync.Shared.try_with_mutex(lane, { mut st => handle_locked(mut st, req, rate) })
     if out is .Some(resp) {
         return resp

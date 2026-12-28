@@ -114,7 +114,7 @@ the Rust reference tree and the Blood/Synergy port are both checked in CI. the B
 | Rust reference | `cargo test --workspace --locked` | ledger CLI, ask/MCP clients, routes CLI, named-route and checked-gateway regressions including crash recovery |
 | Blood/Synergy port | `cd blood && blood pkg fetch && blood check && blood test` | 25 boundary and stream tests. `blood build --release -o rr` builds the matching `rr` binary. |
 | live router e2e | `python3 scripts/router_e2e.py --binary <rr>` | cost selection, deterministic weighted selection across restart, health failover and persistence across restart; CI runs it against both binaries |
-| Rust/Blood parity | `python3 scripts/parity.py --rust target/release/rr --blood blood/rr` | same CLI/ledger, named routes over HTTP/SSE/restart, `ask`, MCP protocol and concurrency, and pool inspection against both binaries; normalizes ports, timestamps and latency fields |
+| Rust/Blood parity | `python3 scripts/parity.py --rust target/release/rr --blood blood/rr` | same CLI/ledger, named routes over HTTP/SSE/restart, `ask`, MCP protocol/concurrency/in-flight stdin EOF, crash and cut-stream recovery, and pool `serve-pool` HTTP/restart behavior against both binaries; normalizes ports, timestamps and latency fields |
 | deeper loopback speed | `python3 scripts/bench.py` | sequential chat, concurrent chat, SSE streaming and checked-receipt validation against the same local mock upstream |
 
 release builds measured on an AMD Ryzen 9 9900X, Linux 7.4 (`scripts/bench.py`, 60 fresh-connection requests per probe, concurrency 8):

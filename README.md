@@ -1,10 +1,12 @@
-# RattleRoute
+# BloodRoute
 
-[![CI](https://github.com/jdot-dev/rattleroute/actions/workflows/ci.yml/badge.svg)](https://github.com/jdot-dev/rattleroute/actions/workflows/ci.yml)
+[![CI](https://github.com/jdot-dev/bloodroute/actions/workflows/ci.yml/badge.svg)](https://github.com/jdot-dev/bloodroute/actions/workflows/ci.yml)
+
+> formerly RattleRoute
 
 **one model name for a chat client. stakeholder-grade control over where its prompts go.**
 
-RattleRoute is a loopback inference gateway written in Rust, with a Blood/Synergy port under `blood/`. your operator keeps a route local, selects among cloud accounts, or requires a checked zero-cost OpenRouter receipt. every attempt reaches disk before the request leaves. if a provider accepts a request and the gateway dies, the unfinished attempt survives the restart. no surprises, no unapproved spend, no awkward follow-up meeting.
+BloodRoute is a loopback inference gateway written in Rust, with a Blood/Synergy port under `blood/`. your operator keeps a route local, selects among cloud accounts, or requires a checked zero-cost OpenRouter receipt. every attempt reaches disk before the request leaves. if a provider accepts a request and the gateway dies, the unfinished attempt survives the restart. no surprises, no unapproved spend, no awkward follow-up meeting.
 
 | strategic objective | onboarding path |
 | --- | --- |
@@ -20,8 +22,8 @@ named routes support OpenAI-style Chat Completions and buffered Anthropic Messag
 on Linux, use Rust 1.89 or newer and a C toolchain. the demo uses a temporary ledger. no keys, models, other services, or procurement tickets required.
 
 ```sh
-git clone https://github.com/jdot-dev/rattleroute.git
-cd rattleroute
+git clone https://github.com/jdot-dev/bloodroute.git
+cd bloodroute
 cargo build --locked --bin rr
 rr=./target/debug/rr
 "$rr" demo
@@ -101,10 +103,35 @@ blood build -o rr
 
 `./rr` then takes the same commands, environment variables, headers and JSON bodies as the Rust build.
 
+
+## tests, regressions and speed
+
+the Rust reference tree and the Blood/Synergy port are both checked in CI. the Blood suite is a regression net for the port: policy boundaries, manifest validation, durable route state and ledger recovery, checked OpenRouter receipts, chat/tool translation, streaming tool calls and relay heartbeats.
+
+| check | command | what it covers |
+| --- | --- | --- |
+| Rust reference | `cargo test --workspace --locked` | ledger CLI, ask/MCP clients, routes CLI, named-route and checked-gateway regressions including crash recovery |
+| Blood/Synergy port | `cd blood && blood check && blood test` | 23 boundary and stream tests; `blood build --release -o rr` builds the matching `rr` binary |
+| loopback speed | `python3 scripts/bench.py` | release binaries against the same local mock upstream |
+
+release builds measured on an AMD Ryzen 9 9900X, Linux 7.4 (`scripts/bench.py --rounds 15 --requests 60`):
+
+| metric | Rust | Blood |
+| --- | ---: | ---: |
+| binary size | 10,347 KiB | 2,580 KiB |
+| `--version` startup | 1.58 ms | 1.65 ms |
+| `routes providers` | 2.05 ms | 1.43 ms |
+| `status --json` | 1.70 ms | 1.27 ms |
+| local route chat p50 | 43.06 ms | 0.84 ms |
+| local route chat p95 | 49.06 ms | 41.47 ms |
+| local route chat throughput | 23 req/s | 264 req/s |
+
+the chat probe is one persistent loopback provider, one local `unpriced` route and a fresh HTTP connection per request. it measures the gateway boundary, not model latency or public-network behavior; rerun `scripts/bench.py` on your host rather than treating these numbers as a guarantee.
+
 ## project status
 
 this is an alpha for a trusted local operator. named routes can stream text, relay function calls and select eligible accounts. cloud routes marked `unpriced` require explicit opt-in and can incur charges. the checked OpenRouter gateway keeps its narrower text-only contract and separate ledger.
 
-RattleRoute began as the `omni-hk` addition to a local fork of [omniroute-rs](https://github.com/ngnawfal/omniroute-rs). it builds independently and retains compatible headers for [HK](https://github.com/jdot-dev/hk). the [Rattle toolchain](https://github.com/anthropics/rattle) is a separate project, and so is the [Blood language](https://blood-lang.org) (enterprise edition: [Synergy](https://synergy-lang.org) — a programming language you can say at work).
+BloodRoute began as the `omni-hk` addition to a local fork of [omniroute-rs](https://github.com/ngnawfal/omniroute-rs). it builds independently and retains compatible headers for [HK](https://github.com/jdot-dev/hk). the [Rattle toolchain](https://github.com/anthropics/rattle) is a separate project, and so is the [Blood language](https://blood-lang.org) (enterprise edition: [Synergy](https://synergy-lang.org) — a programming language you can say at work).
 
 [contributing](CONTRIBUTING.md) · [security](SECURITY.md) · [MIT license](LICENSE)

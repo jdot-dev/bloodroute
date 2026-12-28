@@ -1,0 +1,16 @@
+{
+  "name": "rr",
+  "version": "0.1.0",
+  "license": "MIT",
+  "blood_version_tested": [
+    "0.0.25"
+  ],
+  "entry": "rr.main.main",
+  "modules": {
+    "policy": "policy.blood",
+    "gateway": "gateway.blood",
+    "routes": "routes_dispatch.blood",
+    "ask": "ask.blood",
+    "mcp": "mcp.blood"
+  }
+}

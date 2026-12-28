@@ -45,3 +45,27 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.89.0 --profile minimal --no-self-update
       - run: cargo +1.89.0 test --workspace --locked
+
+  blood:
+    name: Linux · Blood 0.0.25
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Clang and Blood 0.0.25
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang
+          curl -fsSL https://blood-lang.org/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version 0.0.25
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check, test and build the Blood/Synergy port
+        working-directory: blood
+        run: |
+          blood check
+          blood test
+          blood build --release -o rr
+          ./rr --version
+          ./rr demo

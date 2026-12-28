@@ -1,6 +1,6 @@
 # Security
 
-Use [GitHub private reporting](https://github.com/jdot-dev/rattleroute/security/advisories/new) for vulnerabilities. Include the commit, platform, checker mode and a reproduction using a temporary ledger and a mock provider. Remove credentials, model prompts, reply text and private filesystem paths. Fixes target `main`.
+Use [GitHub private reporting](https://github.com/jdot-dev/bloodroute/security/advisories/new) for vulnerabilities. Include the commit, platform, checker mode and a reproduction using a temporary ledger and a mock provider. Remove credentials, model prompts, reply text and private filesystem paths. Fixes target `main`.
 
 ## Deployment assumptions
 

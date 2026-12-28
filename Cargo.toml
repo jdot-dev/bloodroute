@@ -4,7 +4,7 @@ version = "0.1.0-alpha.1"
 edition = "2021"
 rust-version = "1.89"
 description = "Local inference router with durable per-account limits and checked OpenRouter lanes"
-repository = "https://github.com/jdot-dev/rattleroute"
+repository = "https://github.com/jdot-dev/bloodroute"
 publish = false
 license = "MIT"
 

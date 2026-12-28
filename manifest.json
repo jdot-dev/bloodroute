@@ -1,0 +1,13 @@
+{
+  "name": "bloodroute",
+  "version": "0.1.0",
+  "license": "MIT",
+  "entry": "blood/rr.blood",
+  "package": "blood/package.blood",
+  "blood_versions": [
+    "0.0.25"
+  ],
+  "blood_version_tested": [
+    "0.0.25"
+  ]
+}
